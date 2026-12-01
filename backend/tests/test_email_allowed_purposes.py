@@ -128,4 +128,5 @@ def test_only_the_reset_route_sends_password_reset_email():
         "flows/handlers/report_send.py": {"report"},
         "ee/billing/invoice_email.py": {"invoice"},
         "routes/orgs.py": {"org_invite"},
+        "notify/alerts.py": {"alert"},
     }
