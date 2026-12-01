@@ -227,6 +227,100 @@ def render_report_email(
     )
 
 
+_ALERT_STATUS_WORDS = {
+    "failed": "failed",
+    "timed_out": "timed out",
+    "error": "errored",
+    "cancelled": "was cancelled",
+}
+
+
+def alert_headline(kind: str | None, status: str | None) -> str:
+    """``"Flow run failed"`` from an alert event's *kind* and *status*.
+
+    Shared by the alert email subject and HTML heading so they cannot drift.
+    """
+    what = (str(kind or "") or "run").replace("_", " ").strip().capitalize()
+    raw = str(status or "").strip().lower()
+    word = _ALERT_STATUS_WORDS.get(raw) or (raw.replace("_", " ") or "needs attention")
+    return f"{what} {word}"
+
+
+def format_alert_email_plain(event: dict, *, cta_url: str | None = None) -> str:
+    """Plain-text part (and ``alert.txt``) of an alert email.
+
+    Built from the same structured *event* fields as the subject and
+    :func:`render_alert_email`, with no chat markup. *error* is capped at 500
+    characters.
+    """
+    status = event.get("status")
+    run_id = event.get("id")
+    label = event.get("name") or run_id or "unknown"
+    lines = [
+        f"{alert_headline(event.get('kind'), status)}: {label}",
+        "",
+        f"Name: {label}",
+        f"Status: {status or 'unknown'}",
+    ]
+    if run_id:
+        lines.append(f"Run ID: {run_id}")
+    if event.get("org_id"):
+        lines.append(f"Org: {event['org_id']}")
+    error = str(event.get("error") or "")[:500]
+    if error.strip():
+        lines += ["", "Error:", error]
+    if cta_url:
+        lines += ["", f"Open flows: {cta_url}"]
+    return "\n".join(lines)
+
+
+def render_alert_email(
+    *,
+    kind: str | None,
+    status: str | None,
+    name: str | None,
+    run_id: str | None = None,
+    org_id: str | None = None,
+    error: str | None = None,
+    cta_url: str | None = None,
+) -> str:
+    """HTML part of an alert email (flow / task / job failure).
+
+    Every field comes from the event and is HTML-escaped here. *error* is
+    capped at 500 characters, like the plain-text alert. *cta_url*, when given,
+    adds an "Open flows" button.
+    """
+    headline = alert_headline(kind, status)
+    rows = [("Name", name or run_id or "unknown"), ("Status", str(status or "unknown"))]
+    if run_id:
+        rows.append(("Run ID", str(run_id)))
+    if org_id:
+        rows.append(("Org", str(org_id)))
+    cell = f"padding:6px 0;font-family:{_FONT};font-size:14px;vertical-align:top;"
+    table = (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 24px;">'
+        + "".join(
+            f'<tr><td style="{cell}color:{_MUTED};width:96px;">{escape(label)}</td>'
+            f'<td style="{cell}color:{_INK};word-break:break-all;">{escape(value)}</td></tr>'
+            for label, value in rows
+        )
+        + "</table>"
+    )
+    err = str(error or "")[:500]
+    body = (
+        f'<h1 style="margin:0 0 16px;font-size:22px;line-height:1.3;color:{_INK};">{escape(headline)}</h1>'
+        + table
+        + (_p("<strong>Error</strong><br>" + "<br>".join(escape(line) for line in err.splitlines())) if err.strip() else "")
+        + (_button(cta_url, "Open flows") if cta_url else "")
+    )
+    label = name or run_id or "unknown"
+    return _layout(
+        title=f"{headline}: {label}",
+        preheader=f"{headline}: {label}",
+        body_html=body,
+    )
+
+
 def invite_when_clause(expires_at: str | None) -> str:
     """``"before March 3, 2027 (UTC)"`` from *expires_at*, else ``"within 14 days"``.
 
