@@ -59,6 +59,12 @@ Conventions:
   expiry date instead of "within 14 days".
 - **Invite link endpoint.** `GET /orgs/{id}/invites/{inviteId}/link` (owner or
   admin) returns a pending invite's current link token without changing it.
+- **HTML transactional email.** Password-reset and org-invite emails are now
+  sent as multipart HTML + plain text: a branded card with the Nubi logo
+  (attached inline, so it does not depend on a public URL) and a button, plus
+  the same plain-text body as before for clients that do not show HTML. Invites
+  now read "as an admin" / "as a member". Reports,
+  invoices and alerts are unchanged (plain text).
 - **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc
   gradient** toggle with **Start** / **End** colours (low→high), or a single
   **Arc color** when off, plus an **Arc ends** control (Auto / Flat / Round).

@@ -98,6 +98,8 @@ Nubi emails the invite link to that address when outbound email is set up for yo
 - **Invite email on its way** — the email was handed to the mail server. This does not confirm delivery; if it doesn't arrive, copy the link and send it yourself.
 - **Email isn't set up for invites** — no email was sent. Click **Copy link** and send it to your teammate yourself.
 
+The invite email has an **Accept invite** button and a plain-text version for mail clients that don't show HTML; both carry the same link.
+
 You can't invite an address that is already a member, or that already has a pending invite which hasn't expired: the form says so and points you to the invite. Use that invite's **Send email again** or **Copy link** instead, or revoke it first if you need a different role. Once an invite has expired, inviting the address again (or **Resend**) sends a fresh link valid for 14 days.
 
 To prevent spam, invite emails are limited: one per address every 10 minutes, 20 per hour per inviter and 50 per hour per org (configurable with the `NUBI_INVITE_EMAIL_COOLDOWN_MINUTES` and `NUBI_RATELIMIT_INVITE_EMAILS_PER_*_HOUR` settings, which apply while `NUBI_RATELIMIT_ENABLED` is on). Over a limit the invite is still created and the notice tells you to copy the link and send it yourself.
