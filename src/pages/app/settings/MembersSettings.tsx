@@ -30,6 +30,7 @@ import {
   createInvite,
   revokeInvite,
   getInviteLink,
+  sendInviteEmail,
   inviteLink,
 } from '../../../lib/members.js'
 import { useAsyncLoad } from '../../../hooks/useAsyncLoad.js'
@@ -63,13 +64,16 @@ function ManualLink({ url }) {
   )
 }
 
-/** { id, email, emailQueued, skipped } from a create-invite response. */
-function noticeFrom(created) {
+/** { id, email, emailQueued, skipped, rotated } from a create-invite (or
+ *  send-email) response. rotated: false when the link was NOT replaced (Send
+ *  email again), so the cooldown copy doesn't claim the old link broke. */
+function noticeFrom(created, { rotated = true } = {}) {
   return {
     id: created.id,
     email: created.email,
     emailQueued: created.email_queued === true,
     skipped: created.email_skipped ?? null,
+    rotated,
   }
 }
 
@@ -78,6 +82,9 @@ function noticeFrom(created) {
 function InviteEmailStatus({ notice }) {
   const who = <strong>{notice.email}</strong>
   if (notice.emailQueued) return <>Invite email on its way to {who}. You can also copy the link.</>
+  if (notice.skipped === 'cooldown' && notice.rotated === false) {
+    return <>{who} was emailed an invite a few minutes ago, so no email was sent. The link in that email still works, or copy it and send it yourself.</>
+  }
   if (notice.skipped === 'cooldown') {
     return <>A new link was made, but {who} was emailed an invite a few minutes ago, so no email was sent. The earlier email&apos;s link no longer works: copy this link and send it yourself.</>
   }
@@ -168,6 +175,16 @@ export default function MembersSettings() {
 
   const ownerCount = members.filter((m) => m.role === 'owner').length
 
+  // The form can't invite an address that is already a member or already has
+  // an unexpired invite (the server answers 409); say so before submitting.
+  const typedEmail = inviteEmail.trim().toLowerCase()
+  const dupMember = typedEmail
+    ? members.find((m) => String(m.email ?? '').toLowerCase() === typedEmail)
+    : null
+  const dupInvite = typedEmail
+    ? invites.find((i) => !isExpired(i) && String(i.email ?? '').toLowerCase() === typedEmail)
+    : null
+
   async function changeRole(m, role) {
     if (role === m.role) return
     setErr(null); setBusyRow(m.user_id); setRowNotice(null)
@@ -191,7 +208,12 @@ export default function MembersSettings() {
       setInviteNotice(noticeFrom(created))
       setInviteEmail(''); refreshMembers()
     }
-    catch (e2) { setErr(e2?.message ?? 'Failed to create invite.') }
+    catch (e2) {
+      // already_invited / already_member carry a specific server message.
+      setErr(e2?.message ?? 'Failed to create invite.')
+      // Invited by someone else meanwhile: reload so the hint and row appear.
+      if (e2?.payload?.error?.code === 'already_invited') refreshMembers()
+    }
     finally { setInviting(false) }
   }
 
@@ -207,6 +229,23 @@ export default function MembersSettings() {
       refreshMembers()
     }
     catch (e) { setErr(e?.message ?? 'Failed to resend invite.') }
+    finally { setResendingId(null) }
+  }
+
+  // "Can't find the email" on an active invite: the same link again (no
+  // rotation, same expiry), under the same limits. resendingId doubles as its
+  // busy flag: a row shows either Resend (expired) or this, never both.
+  async function handleSendAgain(inv) {
+    setErr(null); setManualLink(null); setRowNotice(null); setResendingId(inv.id)
+    try {
+      const res = await sendInviteEmail(orgId, inv.id)
+      setRowNotice(noticeFrom({ ...res, id: inv.id, email: inv.email }, { rotated: false }))
+    }
+    catch (e) {
+      // Most likely expired or revoked meanwhile: reload to show its real state.
+      setErr(e?.message ?? 'Failed to send the invite email.')
+      refreshMembers()
+    }
     finally { setResendingId(null) }
   }
 
@@ -309,11 +348,30 @@ export default function MembersSettings() {
               aria-label="Invite role"
               options={ORG_ROLES.filter((r) => r !== 'owner' || currentRole === 'owner')}
             />
-            <PrimaryButton type="submit" busy={inviting} disabled={inviting || !isValidEmail(inviteEmail)} className="shrink-0">
+            <PrimaryButton type="submit" busy={inviting} disabled={inviting || !isValidEmail(inviteEmail) || !!dupInvite || !!dupMember} className="shrink-0">
               {!inviting && <UserPlus size={14} />}
               Invite
             </PrimaryButton>
           </form>
+          {(dupMember || dupInvite) && (
+            <p className="nubi-notice nubi-notice-warning mt-3 mb-0 flex flex-wrap items-center gap-2 text-xs" role="status">
+              <span className="flex-1 min-w-0">
+                {dupMember
+                  ? <><strong>{inviteEmail.trim()}</strong> is already a member of this org.</>
+                  : <><strong>{inviteEmail.trim()}</strong> already has a pending invite. Use <strong>Send email again</strong> or <strong>Copy link</strong> on it below, or revoke it first to change the role.</>}
+              </span>
+              {!dupMember && dupInvite && (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => document.getElementById(`invite-row-${dupInvite.id}`)
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                >
+                  Show invite
+                </Button>
+              )}
+            </p>
+          )}
           {inviteNotice && (
             <div
               className={`nubi-notice ${inviteNotice.emailQueued ? 'nubi-notice-success' : 'nubi-notice-warning'} mt-3 flex flex-wrap items-center gap-2 text-xs`}
@@ -422,7 +480,7 @@ export default function MembersSettings() {
             {invites.map((inv) => {
               const expired = isExpired(inv)
               return (
-              <li key={inv.id} className="flex flex-wrap items-center gap-2 py-3">
+              <li key={inv.id} id={`invite-row-${inv.id}`} className="flex flex-wrap items-center gap-2 py-3">
                 <Avatar email={inv.email} />
                 <div className="min-w-0 flex-1">
                   <p className="text-sm text-fg truncate" title={inv.email}>{inv.email}</p>
@@ -451,6 +509,20 @@ export default function MembersSettings() {
                     Resend
                   </Button>
                 ) : (
+                <>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => handleSendAgain(inv)}
+                  disabled={resendingId === inv.id}
+                  title="Email the same link again (it keeps working, expiry unchanged)"
+                  aria-label={`Send invite email again to ${inv.email}`}
+                >
+                  {resendingId === inv.id
+                    ? <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                    : <Mail size={13} aria-hidden="true" />}
+                  Send email again
+                </Button>
                 <Button
                   variant="secondary"
                   size="xs"
@@ -463,6 +535,7 @@ export default function MembersSettings() {
                     : copiedToken === inv.id ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
                   {copiedToken === inv.id ? 'Copied' : 'Copy link'}
                 </Button>
+                </>
                 )}
                 <Button
                   variant="ghost"
