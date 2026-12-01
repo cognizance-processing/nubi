@@ -264,6 +264,8 @@ def handle(
                     "subject": subject,
                     "body": body,
                     "format": fmt,
+                    "board_id": board_id,
+                    "board_name": board.get("name") or "",
                 }
                 emails_sent += send_report(sender, per_target, rendered_for_recipient)
             except Exception as exc:  # noqa: BLE001
@@ -279,6 +281,8 @@ def handle(
                 "subject": subject,
                 "body": body,
                 "format": fmt,
+                "board_id": board_id,
+                "board_name": board.get("name") or "",
             }
             emails_sent = send_report(sender, target, rendered)
         except Exception as exc:  # noqa: BLE001
