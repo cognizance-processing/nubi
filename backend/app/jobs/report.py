@@ -208,7 +208,11 @@ class SmtpEmailSender:
                 # alternative(plain, related(html, images...))
                 html_part = msg.get_payload()[-1]
                 for cid, png in inline_images.items():
-                    html_part.add_related(png, maintype="image", subtype="png", cid=f"<{cid}>")
+                    # A filename so clients that list inline parts don't show "noname".
+                    html_part.add_related(
+                        png, maintype="image", subtype="png", cid=f"<{cid}>",
+                        disposition="inline", filename=f"{cid.split('@', 1)[0]}.png",
+                    )
 
         if attachment_name is not None and attachment_data is not None:
             data = attachment_data.encode("utf-8") if isinstance(attachment_data, str) else attachment_data

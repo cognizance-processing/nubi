@@ -382,6 +382,31 @@ async def test_inviter_name_with_line_breaks_is_one_line_in_the_body():
 
 
 @pytest.mark.asyncio
+async def test_plain_and_html_parts_show_the_same_inviter_and_expiry():
+    from html import escape
+
+    from app.routes import orgs
+
+    sender = _RecordingSender()
+    inviter = "Evil\r\nName " + "A" * 120  # over the 80-char display cap
+    with patch.object(orgs, "_get_org_name", new=AsyncMock(return_value="Acme")):
+        await orgs._send_org_invite(
+            sender, invite_id="i1", org_id=ORG, to="invitee@example.com", token="tok",
+            role="admin", inviter=inviter, expires_at="2027-03-03T12:00:00+00:00",
+        )
+    mail = sender.sent[0]
+    who = orgs._email_display(inviter)
+    assert len(who) == 80 and who.startswith("Evil Name A")
+    assert mail["body"].startswith(f"{who} invited you")
+    assert f"{escape(who)} invited you" in mail["html"]
+    assert "A" * 120 not in mail["html"] and "\r" not in mail["html"]
+    when = "before March 3, 2027 (UTC)"
+    assert f"open this link {when}" in mail["body"]
+    assert f"open this link {when}" in mail["html"]
+    assert "as an admin" in mail["body"] and "as an admin" in mail["html"]
+
+
+@pytest.mark.asyncio
 async def test_create_org_rejects_control_characters_in_the_name():
     from app.errors import AppError
     from app.routes import orgs

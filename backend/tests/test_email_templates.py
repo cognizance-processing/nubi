@@ -146,6 +146,8 @@ def test_smtp_inline_images_make_html_multipart_related():
     assert f'src="cid:{LOGO_CID}"' in html_part.get_content()
     assert image.get_content_type() == "image/png"
     assert image["Content-ID"] == f"<{LOGO_CID}>"
+    assert image.get_content_disposition() == "inline"  # not listed as an attachment
+    assert image.get_filename() == "nubi-logo.png"
     assert image.get_content() == inline_images()[LOGO_CID]
 
 

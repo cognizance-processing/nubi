@@ -127,7 +127,11 @@ def render_password_reset(link: str, *, minutes: int) -> str:
     )
 
 
-def _invite_when_clause(expires_at: str | None) -> str:
+def invite_when_clause(expires_at: str | None) -> str:
+    """``"before March 3, 2027 (UTC)"`` from *expires_at*, else ``"within 14 days"``.
+
+    Shared by the plain-text and HTML invite bodies so they cannot drift.
+    """
     when = "within 14 days"
     if expires_at:
         from datetime import datetime, timezone
@@ -143,10 +147,14 @@ def _invite_when_clause(expires_at: str | None) -> str:
 def render_org_invite(
     link: str, *, org_name: str, role: str, inviter: str, expires_at: str | None = None
 ) -> str:
-    """HTML part of the org member invite email."""
+    """HTML part of the org member invite email.
+
+    *inviter* and *org_name* should already be cleaned for display (the caller
+    runs them through ``_email_display``); they are HTML-escaped here.
+    """
     who = escape(inviter or "Someone")
     org = escape(org_name)
-    when = _invite_when_clause(expires_at)
+    when = invite_when_clause(expires_at)
     body = (
         f'<h1 style="margin:0 0 16px;font-size:22px;line-height:1.3;color:{_INK};">Join {org} on Nubi</h1>'
         + _p(f"{who} invited you to join <strong>{org}</strong> on Nubi as {escape(with_article(role))}.")
