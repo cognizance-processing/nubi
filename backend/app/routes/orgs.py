@@ -241,6 +241,14 @@ class InviteLinkOut(BaseModel):
     token: str
 
 
+class InviteEmailOut(BaseModel):
+    """Result of sending a pending invite's email again (no token: it is
+    unchanged, and GET .../link returns it)."""
+
+    email_queued: bool = False
+    email_skipped: Literal["off", "cooldown", "limit"] | None = None
+
+
 class InvitesListResponse(BaseModel):
     invites: list[InviteOut]
 
@@ -877,7 +885,13 @@ async def create_invite(
     body: CreateInviteIn,
     user: dict[str, Any] = Depends(current_user),
 ) -> CreatedInviteOut:
-    """Create (or refresh) a pending invite for an email + role (owner/admin only).
+    """Create a pending invite for an email + role (owner/admin only).
+
+    409 ``already_member`` when the address is already in the org, and 409
+    ``already_invited`` when it has an unexpired pending invite (use
+    ``POST .../send-email`` or ``GET .../link`` for it, or revoke it first). An
+    EXPIRED pending invite is refreshed in place: new token, role and 14 more
+    days (the UI's Resend).
 
     Returns the invite incl. its `token`; the frontend builds the accept link
     (`/invite/<token>`). The invite email (purpose ``org_invite``) is sent in
@@ -907,13 +921,24 @@ async def create_invite(
     if existing_member is not None:
         raise AppError("already_member", "That person is already a member of this org.", 409)
 
-    token = secrets.token_urlsafe(32)
-    # Re-invite refreshes the existing pending row (the partial unique index
-    # allows only one pending invite per org+email).
+    # One pending invite per org+email (partial unique index). An ACTIVE one is
+    # refused: re-inviting would rotate its token and break the link already
+    # sent. The row actions cover that (Send email again, Copy link, Revoke then
+    # invite to change the role). An EXPIRED one is refreshed in place (Resend).
     existing = await fetchrow(
-        "SELECT id FROM org_invites WHERE org_id = $1::uuid AND lower(email) = $2 AND status = 'pending'",
+        "SELECT id, (expires_at > now()) AS active FROM org_invites "
+        "WHERE org_id = $1::uuid AND lower(email) = $2 AND status = 'pending'",
         org_id, email,
     )
+    if existing is not None and existing["active"]:
+        raise AppError(
+            "already_invited",
+            "That address already has a pending invite. Use Send email again or Copy link "
+            "on it, or revoke it first to change the role.",
+            409,
+        )
+
+    token = secrets.token_urlsafe(32)
     if existing is not None:
         row = await fetchrow(
             "UPDATE org_invites SET role = $2, token = $3, invited_by = $4::uuid, "
@@ -937,6 +962,7 @@ async def create_invite(
         token=token,
         role=out.role,
         inviter=str(user.get("name") or user.get("email") or "").strip(),
+        expires_at=out.expires_at,
     )
     return CreatedInviteOut(
         **out.model_dump(), email_queued=skipped is None, email_skipped=skipped
@@ -971,6 +997,49 @@ async def get_invite_link(
     return InviteLinkOut(token=str(row["token"]))
 
 
+@router.post("/{org_id}/invites/{invite_id}/send-email", response_model=InviteEmailOut)
+async def send_invite_email(
+    org_id: str,
+    invite_id: str,
+    user: dict[str, Any] = Depends(current_user),
+) -> InviteEmailOut:
+    """Email a pending, unexpired invite again with its CURRENT link (owner/admin only).
+
+    For "I can't find the email": unlike inviting the address again, nothing
+    in the invite changes (token, expires_at and created_at stay as they are),
+    so a link already emailed or shared keeps working. The send counts towards
+    the same invite email caps as a new invite (``consume_invite_email``); when
+    a cap or the cooldown applies, ``email_skipped`` says so and nothing is sent.
+    Expired invites 404 like ``GET .../link``: invite them again instead."""
+    await _require_manage(str(user["id"]), org_id)
+    try:
+        uuid.UUID(invite_id)
+    except ValueError:
+        raise AppError("not_found", "Invite not found.", 404) from None
+    row = await fetchrow(
+        "SELECT id, email, role, token, expires_at FROM org_invites "
+        "WHERE id = $1::uuid AND org_id = $2::uuid "
+        "AND status = 'pending' AND expires_at > now()",
+        invite_id, org_id,
+    )
+    if row is None or not row["token"]:
+        raise AppError(
+            "not_found", "Invite not found or expired. Invite them again for a new link.", 404
+        )
+    expires_at = row["expires_at"]
+    skipped = _queue_invite_email(
+        invite_id=str(row["id"]),
+        org_id=org_id,
+        inviter_id=str(user["id"]),
+        to=str(row["email"]),
+        token=str(row["token"]),
+        role=str(row["role"]),
+        inviter=str(user.get("name") or user.get("email") or "").strip(),
+        expires_at=expires_at.isoformat() if hasattr(expires_at, "isoformat") else expires_at,
+    )
+    return InviteEmailOut(email_queued=skipped is None, email_skipped=skipped)
+
+
 # Keeps background send tasks alive until they finish (asyncio only holds
 # weak references to tasks).
 _invite_email_tasks: set[asyncio.Task[None]] = set()
@@ -978,7 +1047,7 @@ _invite_email_tasks: set[asyncio.Task[None]] = set()
 
 def _queue_invite_email(
     *, invite_id: str, org_id: str, inviter_id: str, to: str, token: str, role: str,
-    inviter: str,
+    inviter: str, expires_at: str | None = None,
 ) -> Literal["off", "cooldown", "limit"] | None:
     """Queue the invite email in the background. Never raises.
 
@@ -1013,7 +1082,7 @@ def _queue_invite_email(
             return reason  # type: ignore[return-value]
         task = asyncio.create_task(
             _send_org_invite(sender, invite_id=invite_id, org_id=org_id, to=to,
-                             token=token, role=role, inviter=inviter)
+                             token=token, role=role, inviter=inviter, expires_at=expires_at)
         )
         _invite_email_tasks.add(task)
         task.add_done_callback(_invite_email_tasks.discard)
@@ -1025,7 +1094,8 @@ def _queue_invite_email(
 
 
 async def _send_org_invite(
-    sender: Any, *, invite_id: str, org_id: str, to: str, token: str, role: str, inviter: str
+    sender: Any, *, invite_id: str, org_id: str, to: str, token: str, role: str, inviter: str,
+    expires_at: str | None = None,
 ) -> None:
     """Send one invite email. Never raises; a failed send keeps the invite."""
     try:
@@ -1039,7 +1109,9 @@ async def _send_org_invite(
             sender.send,
             to=to,
             subject=f"You're invited to join {org_name} on Nubi",
-            body=_invite_email_body(link, org_name=org_name, role=role, inviter=inviter),
+            body=_invite_email_body(
+                link, org_name=org_name, role=role, inviter=inviter, expires_at=expires_at
+            ),
         )
     except Exception:
         logger.warning(
@@ -1047,12 +1119,24 @@ async def _send_org_invite(
         )
 
 
-def _invite_email_body(link: str, *, org_name: str, role: str, inviter: str) -> str:
+def _invite_email_body(
+    link: str, *, org_name: str, role: str, inviter: str, expires_at: str | None = None
+) -> str:
     who = _email_display(inviter) or "Someone"
     org_name = _email_display(org_name) or "an organization"
+    # The real expiry, so an email sent again later doesn't promise 14 days.
+    when = "within 14 days"
+    if expires_at:
+        from datetime import datetime, timezone  # noqa: PLC0415
+
+        try:
+            dt = datetime.fromisoformat(str(expires_at)).astimezone(timezone.utc)
+            when = f"before {dt.strftime('%B')} {dt.day}, {dt.year} (UTC)"
+        except ValueError:
+            pass
     return (
         f"{who} invited you to join {org_name} on Nubi as {role}.\n\n"
-        "To accept, open this link within 14 days and sign in (or create an "
+        f"To accept, open this link {when} and sign in (or create an "
         "account) with this email address:\n\n"
         f"{link}\n\n"
         "If you did not expect this invite, you can ignore this email.\n"
