@@ -63,8 +63,11 @@ Conventions:
   sent as multipart HTML + plain text: a branded card with the Nubi logo
   (attached inline, so it does not depend on a public URL) and a button, plus
   the same plain-text body as before for clients that do not show HTML. Invites
-  now read "as an admin" / "as a member". Reports,
-  invoices and alerts are unchanged (plain text).
+  now read "as an admin" / "as a member". Nubi Cloud invoice emails (amount due
+  and paid receipt) use the same card: a summary of the totals, a note that
+  the PDF is attached and a **View billing** button to `{FRONTEND_URL}/billing`.
+  The PDF attachment, subjects and plain-text body are unchanged. Reports and
+  alerts are unchanged (plain text).
 - **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc
   gradient** toggle with **Start** / **End** colours (low→high), or a single
   **Arc color** when off, plus an **Arc ends** control (Auto / Flat / Round).
