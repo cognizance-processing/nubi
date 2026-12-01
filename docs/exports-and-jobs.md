@@ -204,6 +204,8 @@ Reports are delivered by email when `SMTP_HOST` is configured. The transport use
 | `SMTP_FROM` | `""` | From address. Falls back to `BILLING_EMAIL` then `COMPANY_EMAIL`. |
 | `EMAIL_ALLOWED_PURPOSES` | `""` | Kinds of email that may really be sent, comma-separated (`password_reset`, `report`, `invoice`, `org_invite`). Empty allows all of them. |
 
+Each report email is multipart: the `body` as the plain-text part, a branded HTML part (Nubi logo attached inline, a "Your report is ready" heading, the `body` text, a note naming the `report.csv` / `report.pdf` attachment, and an **Open dashboard** button to `{FRONTEND_URL}/d/{board_id}` when `FRONTEND_URL` is set), and the report as an attachment. `subject` and `body` are sent as written; in the HTML part `body` is treated as text (escaped, line breaks kept), never as HTML. When `body` is empty, both parts use `Here is your scheduled Nubi report for "<board name>".` instead. If the HTML part cannot be built, the email still goes out as plain text with the attachment.
+
 When `SMTP_HOST` is not set, or `EMAIL_ALLOWED_PURPOSES` is set and leaves out `report`, reports are generated and run records are written normally — emails are simply not sent. This means OSS/self-hosted deployments and development environments work without a mail server configured.
 
 ---
