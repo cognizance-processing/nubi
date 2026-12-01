@@ -62,6 +62,15 @@ def test_password_reset_only():
         assert isinstance(get_default_sender(s, purpose=purpose), NullSender), purpose
 
 
+def test_org_invites_need_their_own_entry():
+    # A hosted list written for password resets only does not send invites.
+    s = _settings(EMAIL_ALLOWED_PURPOSES="password_reset")
+    assert isinstance(get_default_sender(s, purpose="org_invite"), NullSender)
+    s = _settings(EMAIL_ALLOWED_PURPOSES="password_reset,org_invite")
+    assert isinstance(get_default_sender(s, purpose="org_invite"), SmtpEmailSender)
+    assert isinstance(get_default_sender(s, purpose="report"), NullSender)
+
+
 def test_list_ignores_case_and_spaces():
     s = _settings(EMAIL_ALLOWED_PURPOSES=" Password_Reset , report ")
     assert allowed_email_purposes(s) == {"password_reset", "report"}
@@ -118,4 +127,5 @@ def test_only_the_reset_route_sends_password_reset_email():
         "jobs/executor.py": {"report"},
         "flows/handlers/report_send.py": {"report"},
         "ee/billing/invoice_email.py": {"invoice"},
+        "routes/orgs.py": {"org_invite"},
     }
