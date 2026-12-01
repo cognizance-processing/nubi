@@ -34,6 +34,16 @@ Conventions:
   delivery. Settings → Members says whether an email went out or the link must
   be shared by hand. **Hosted environments that set
   `EMAIL_ALLOWED_PURPOSES=password_reset` must add `org_invite` to send invites.**
+- **Invite email limits.** Invite emails are capped: one per address per org
+  every `NUBI_INVITE_EMAIL_COOLDOWN_MINUTES` (10), and per hour
+  `NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR` (20) per inviter and
+  `NUBI_RATELIMIT_INVITE_EMAILS_PER_ORG_HOUR` (50) per org. Over a cap the invite
+  is still created (re-invites still rotate the link) but no email is sent;
+  `POST /orgs/{id}/invites` returns `email_queued: false` with
+  `email_skipped: "cooldown"` or `"limit"` (`"off"` when email is off for
+  invites), and Settings → Members says to copy the link. The caps use the
+  rate limiter (Redis when configured) and apply only while
+  `NUBI_RATELIMIT_ENABLED` is on; keep it on in hosted environments.
 - **Invite link endpoint.** `GET /orgs/{id}/invites/{inviteId}/link` (owner or
   admin) returns a pending invite's current link token without changing it.
 - **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc
@@ -108,6 +118,10 @@ Conventions:
   copies the invite's existing link instead of quietly making a new one (which
   broke any link already shared). If the browser blocks the clipboard, the link
   is shown to copy by hand instead of an error.
+- **Expired invites.** Pending invites past their 14 days are marked **Expired**
+  (with the date) in Settings → Members, and **Resend** replaces **Copy link**:
+  it re-invites the same address and role with a fresh 14-day link and email
+  (subject to the invite email limits).
 - **Readable gauge scale labels.** A needle gauge's arc numbers no longer show
   raw floats such as `16.6666666667` when the tick count doesn't divide the
   range evenly. They are rounded to suit the tick spacing, or follow a new

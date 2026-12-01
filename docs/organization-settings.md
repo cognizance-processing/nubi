@@ -100,12 +100,15 @@ Nubi emails the invite link to that address when outbound email is set up for yo
 
 Inviting the same address again sends a fresh link (and a new email); the earlier link stops working.
 
+To prevent spam, invite emails are limited: one per address every 10 minutes, 20 per hour per inviter and 50 per hour per org (configurable with the `NUBI_INVITE_EMAIL_COOLDOWN_MINUTES` and `NUBI_RATELIMIT_INVITE_EMAILS_PER_*_HOUR` settings, which apply while `NUBI_RATELIMIT_ENABLED` is on). Over a limit the invite is still created and the notice tells you to copy the link and send it yourself.
+
 Invites last 14 days. To accept, your teammate opens the link and signs in, or creates an account, with the invited email address. They then join the org with the invited role.
 
 Pending invites appear in a **Pending invites** card. From there you can:
 
 - **Copy link** — copies the invite's current link to your clipboard, including after a page refresh. It does not create a new link or send another email, so a link you already shared keeps working. If your browser blocks clipboard access, the link is shown so you can copy it by hand.
 - **Revoke** (trash icon) — cancels the invite immediately.
+- **Resend** — shown instead of **Copy link** when an invite has passed its 14 days. The row is marked **Expired** with the date, because its link no longer works. Resend invites the same address with the same role again: a new link valid for 14 more days, emailed under the same invite email limits as any other invite (if the email is skipped, the notice tells you to copy the new link yourself).
 
 ### Change a member's role
 
