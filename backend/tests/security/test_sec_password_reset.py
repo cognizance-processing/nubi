@@ -92,6 +92,8 @@ async def test_forgot_reset_login(client, fake_db, mail):
     assert (await _forgot(client)).status_code == 200
     assert mail.sent[0]["to"] == EMAIL
     assert "http://localhost:3000/reset-password#token=" in mail.sent[0]["body"]
+    assert 'href="http://localhost:3000/reset-password#token=' in mail.sent[0]["html"]
+    assert mail.sent[0]["inline_images"]  # header logo travels inside the message
     assert "attachment_name" not in mail.sent[0]
 
     resp = await _reset(client, _token(mail))

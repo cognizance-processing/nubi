@@ -38,10 +38,15 @@ class _RecordingSender:
         self.sent: list[dict] = []
         self.fail = fail
 
-    def send(self, to, subject, body, attachment_name=None, attachment_data=None):
+    def send(
+        self, to, subject, body, attachment_name=None, attachment_data=None, *,
+        html=None, inline_images=None,
+    ):
         if self.fail:
             raise OSError("smtp down")
-        self.sent.append({"to": to, "subject": subject, "body": body})
+        self.sent.append(
+            {"to": to, "subject": subject, "body": body, "html": html, "inline_images": inline_images}
+        )
 
 
 async def _create(
@@ -101,6 +106,12 @@ async def test_invite_is_emailed_with_frontend_url_link(caplog):
     expected = f"{get_settings().FRONTEND_URL.rstrip('/')}/invite/{out.token}"
     assert expected in mail["body"]
     assert "Boss" in mail["body"]
+    assert f'href="{expected}"' in mail["html"]
+    assert "Acme" in mail["html"]
+    assert "as a member" in mail["body"]
+    from app.email.templates import LOGO_CID
+    assert f'src="cid:{LOGO_CID}"' in mail["html"]
+    assert mail["inline_images"][LOGO_CID].startswith(b"\x89PNG")
     assert "email queued" in caplog.text
 
 
@@ -368,6 +379,31 @@ async def test_inviter_name_with_line_breaks_is_one_line_in_the_body():
     await _create(sender, user=user)
     body = sender.sent[0]["body"]
     assert body.startswith("Evil Visit https://evil.example invited you to join Acme")
+
+
+@pytest.mark.asyncio
+async def test_plain_and_html_parts_show_the_same_inviter_and_expiry():
+    from html import escape
+
+    from app.routes import orgs
+
+    sender = _RecordingSender()
+    inviter = "Evil\r\nName " + "A" * 120  # over the 80-char display cap
+    with patch.object(orgs, "_get_org_name", new=AsyncMock(return_value="Acme")):
+        await orgs._send_org_invite(
+            sender, invite_id="i1", org_id=ORG, to="invitee@example.com", token="tok",
+            role="admin", inviter=inviter, expires_at="2027-03-03T12:00:00+00:00",
+        )
+    mail = sender.sent[0]
+    who = orgs._email_display(inviter)
+    assert len(who) == 80 and who.startswith("Evil Name A")
+    assert mail["body"].startswith(f"{who} invited you")
+    assert f"{escape(who)} invited you" in mail["html"]
+    assert "A" * 120 not in mail["html"] and "\r" not in mail["html"]
+    when = "before March 3, 2027 (UTC)"
+    assert f"open this link {when}" in mail["body"]
+    assert f"open this link {when}" in mail["html"]
+    assert "as an admin" in mail["body"] and "as an admin" in mail["html"]
 
 
 @pytest.mark.asyncio

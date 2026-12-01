@@ -83,6 +83,9 @@ class EmailSender(Protocol):
         body: str,
         attachment_name: str | None = None,
         attachment_data: bytes | str | None = None,
+        *,
+        html: str | None = None,
+        inline_images: dict[str, bytes] | None = None,
     ) -> None:
         """Send one email to *to*, with an attachment when one is given.
 
@@ -99,6 +102,13 @@ class EmailSender(Protocol):
             for a plain message.
         attachment_data:
             The attachment bytes/str (CSV text or PDF bytes), or ``None``.
+        html:
+            Optional HTML body. When given, the message is
+            ``multipart/alternative`` with *body* as the ``text/plain`` part.
+        inline_images:
+            PNGs the HTML references as ``cid:<key>``, keyed by Content-ID.
+            Sent inside the message (``multipart/related``) with the HTML part.
+            Ignored without *html*.
         """
         ...
 
@@ -126,6 +136,9 @@ class NullSender:
         body: str,
         attachment_name: str | None = None,
         attachment_data: bytes | str | None = None,
+        *,
+        html: str | None = None,
+        inline_images: dict[str, bytes] | None = None,
     ) -> None:
         """Record the send in ``self.sent`` (no actual sending)."""
         self.sent.append(
@@ -135,6 +148,8 @@ class NullSender:
                 "body": body,
                 "attachment_name": attachment_name,
                 "attachment_data": attachment_data,
+                "html": html,
+                "inline_images": inline_images,
             }
         )
 
@@ -178,12 +193,26 @@ class SmtpEmailSender:
         body: str,
         attachment_name: str | None = None,
         attachment_data: bytes | str | None = None,
+        *,
+        html: str | None = None,
+        inline_images: dict[str, bytes] | None = None,
     ) -> None:
         msg = EmailMessage()
         msg["Subject"] = subject
         msg["From"] = formataddr((self.from_name or self.from_addr, self.from_addr))
         msg["To"] = to
         msg.set_content(body)
+        if html is not None:
+            msg.add_alternative(html, subtype="html")
+            if inline_images:
+                # alternative(plain, related(html, images...))
+                html_part = msg.get_payload()[-1]
+                for cid, png in inline_images.items():
+                    # A filename so clients that list inline parts don't show "noname".
+                    html_part.add_related(
+                        png, maintype="image", subtype="png", cid=f"<{cid}>",
+                        disposition="inline", filename=f"{cid.split('@', 1)[0]}.png",
+                    )
 
         if attachment_name is not None and attachment_data is not None:
             data = attachment_data.encode("utf-8") if isinstance(attachment_data, str) else attachment_data

@@ -47,7 +47,8 @@ requests send nothing until one is used or expires. Expired links are deleted
 when a new one is issued. Nothing is sent when
 `SMTP_HOST` is not set, when `EMAIL_ALLOWED_PURPOSES` is set and leaves out
 `password_reset`, or to an account that has no password (one that signs in
-with Google).
+with Google). The email is multipart: an HTML part with a button and a
+plain-text part, both carrying the same link.
 
 ### `POST /auth/reset-password`
 

@@ -1100,18 +1100,25 @@ async def _send_org_invite(
     """Send one invite email. Never raises; a failed send keeps the invite."""
     try:
         from app.config import get_settings  # noqa: PLC0415
+        from app.email.templates import inline_images, render_org_invite  # noqa: PLC0415
 
         # Cleaned: a CR/LF in the name would make the Subject header invalid
         # and the send fail after email_queued was already reported.
         org_name = _email_display(await _get_org_name(org_id)) or "an organization"
+        # Cleaned once so the plain and HTML parts show the same name.
+        who = _email_display(inviter) or "Someone"
         link = f"{get_settings().FRONTEND_URL.rstrip('/')}/invite/{token}"
         await asyncio.to_thread(
             sender.send,
             to=to,
             subject=f"You're invited to join {org_name} on Nubi",
             body=_invite_email_body(
-                link, org_name=org_name, role=role, inviter=inviter, expires_at=expires_at
+                link, org_name=org_name, role=role, inviter=who, expires_at=expires_at
             ),
+            html=render_org_invite(
+                link, org_name=org_name, role=role, inviter=who, expires_at=expires_at
+            ),
+            inline_images=inline_images(),
         )
     except Exception:
         logger.warning(
@@ -1122,20 +1129,14 @@ async def _send_org_invite(
 def _invite_email_body(
     link: str, *, org_name: str, role: str, inviter: str, expires_at: str | None = None
 ) -> str:
+    from app.email.templates import invite_when_clause, with_article  # noqa: PLC0415
+
     who = _email_display(inviter) or "Someone"
     org_name = _email_display(org_name) or "an organization"
     # The real expiry, so an email sent again later doesn't promise 14 days.
-    when = "within 14 days"
-    if expires_at:
-        from datetime import datetime, timezone  # noqa: PLC0415
-
-        try:
-            dt = datetime.fromisoformat(str(expires_at)).astimezone(timezone.utc)
-            when = f"before {dt.strftime('%B')} {dt.day}, {dt.year} (UTC)"
-        except ValueError:
-            pass
+    when = invite_when_clause(expires_at)
     return (
-        f"{who} invited you to join {org_name} on Nubi as {role}.\n\n"
+        f"{who} invited you to join {org_name} on Nubi as {with_article(role)}.\n\n"
         f"To accept, open this link {when} and sign in (or create an "
         "account) with this email address:\n\n"
         f"{link}\n\n"
