@@ -35,6 +35,8 @@ up automatically.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import secrets
 import uuid
@@ -51,6 +53,8 @@ from app.repos import projects as projects_repo
 from app.repos.provider import Repo, get_repo
 from app.routes import api_router
 from app.routes._org import forget_membership
+
+logger = logging.getLogger(__name__)
 
 # ── Sub-router ────────────────────────────────────────────────────────────────
 async def _enforce_org_pin(request: Request) -> None:
@@ -197,6 +201,19 @@ class InviteOut(BaseModel):
     invited_by: str | None = None
     created_at: str
     expires_at: str
+
+
+class CreatedInviteOut(InviteOut):
+    # True when the invite email was queued with a real mail transport. It
+    # does NOT mean the email was delivered (sending happens after the
+    # response; failures are only logged). False when outbound email is off
+    # for invites (no SMTP_HOST, or EMAIL_ALLOWED_PURPOSES leaves out
+    # org_invite) — the admin has to share the link themselves.
+    email_queued: bool = False
+
+
+class InviteLinkOut(BaseModel):
+    token: str
 
 
 class InvitesListResponse(BaseModel):
@@ -827,17 +844,18 @@ async def list_invites(
     return InvitesListResponse(invites=[_invite_row_to_out(dict(r)) for r in rows])
 
 
-@router.post("/{org_id}/invites", response_model=InviteOut, status_code=201)
+@router.post("/{org_id}/invites", response_model=CreatedInviteOut, status_code=201)
 async def create_invite(
     org_id: str,
     body: CreateInviteIn,
     user: dict[str, Any] = Depends(current_user),
-) -> InviteOut:
+) -> CreatedInviteOut:
     """Create (or refresh) a pending invite for an email + role (owner/admin only).
 
     Returns the invite incl. its `token`; the frontend builds the accept link
-    (`/invite/<token>`). Email delivery is best-effort and only happens if a
-    mail sender is configured (none is wired by default)."""
+    (`/invite/<token>`). The invite email (purpose ``org_invite``) is sent in
+    the background when outbound email is on; ``email_queued`` says whether a
+    send was queued, not whether it was delivered."""
     manager = await _require_manage(str(user["id"]), org_id)
     email = body.email.strip().lower()
     if not _EMAIL_RE.match(email):
@@ -877,7 +895,114 @@ async def create_invite(
             "RETURNING id, email, role, status, token, invited_by, created_at, expires_at",
             org_id, email, body.role, token, str(user["id"]),
         )
-    return _invite_row_to_out(dict(row), with_token=True)
+    out = _invite_row_to_out(dict(row), with_token=True)
+    queued = _queue_invite_email(
+        invite_id=out.id,
+        org_id=org_id,
+        to=out.email,
+        token=token,
+        role=out.role,
+        inviter=str(user.get("name") or user.get("email") or "").strip(),
+    )
+    return CreatedInviteOut(**out.model_dump(), email_queued=queued)
+
+
+@router.get("/{org_id}/invites/{invite_id}/link", response_model=InviteLinkOut)
+async def get_invite_link(
+    org_id: str,
+    invite_id: str,
+    user: dict[str, Any] = Depends(current_user),
+) -> InviteLinkOut:
+    """Return the CURRENT accept-link token of a pending invite (owner/admin only).
+
+    Read-only: the token is not rotated and no email is sent, so a link that
+    was already emailed or shared keeps working. Managers could always get a
+    working link by re-inviting; this just avoids breaking the earlier one."""
+    await _require_manage(str(user["id"]), org_id)
+    try:
+        uuid.UUID(invite_id)
+    except ValueError:
+        raise AppError("not_found", "Invite not found.", 404) from None
+    row = await fetchrow(
+        "SELECT token FROM org_invites WHERE id = $1::uuid AND org_id = $2::uuid "
+        "AND status = 'pending' AND expires_at > now()",
+        invite_id, org_id,
+    )
+    if row is None or not row["token"]:
+        raise AppError(
+            "not_found", "Invite not found or expired. Invite them again for a new link.", 404
+        )
+    return InviteLinkOut(token=str(row["token"]))
+
+
+# Keeps background send tasks alive until they finish (asyncio only holds
+# weak references to tasks).
+_invite_email_tasks: set[asyncio.Task[None]] = set()
+
+
+def _queue_invite_email(
+    *, invite_id: str, org_id: str, to: str, token: str, role: str, inviter: str
+) -> bool:
+    """Queue the invite email in the background. Never raises.
+
+    Returns True when the send was queued with a real mail transport (not that
+    it was delivered), False when it was skipped because outbound email is off
+    for ``org_invite`` (no SMTP_HOST, or EMAIL_ALLOWED_PURPOSES leaves it out).
+    """
+    try:
+        from app.jobs.report import NullSender, get_default_sender  # noqa: PLC0415
+
+        sender = get_default_sender(purpose="org_invite")
+        if isinstance(sender, NullSender):
+            logger.info(
+                "org invite %s (org %s): email skipped, outbound email is off for "
+                "org_invite (SMTP_HOST is not set, or EMAIL_ALLOWED_PURPOSES leaves it out)",
+                invite_id, org_id,
+            )
+            return False
+        task = asyncio.create_task(
+            _send_org_invite(sender, invite_id=invite_id, org_id=org_id, to=to,
+                             token=token, role=role, inviter=inviter)
+        )
+        _invite_email_tasks.add(task)
+        task.add_done_callback(_invite_email_tasks.discard)
+        logger.info("org invite %s (org %s): email queued", invite_id, org_id)
+        return True
+    except Exception:
+        logger.exception("org invite %s (org %s): could not queue email", invite_id, org_id)
+        return False
+
+
+async def _send_org_invite(
+    sender: Any, *, invite_id: str, org_id: str, to: str, token: str, role: str, inviter: str
+) -> None:
+    """Send one invite email. Never raises; a failed send keeps the invite."""
+    try:
+        from app.config import get_settings  # noqa: PLC0415
+
+        org_name = await _get_org_name(org_id) or "an organization"
+        link = f"{get_settings().FRONTEND_URL.rstrip('/')}/invite/{token}"
+        await asyncio.to_thread(
+            sender.send,
+            to=to,
+            subject=f"You're invited to join {org_name} on Nubi",
+            body=_invite_email_body(link, org_name=org_name, role=role, inviter=inviter),
+        )
+    except Exception:
+        logger.warning(
+            "org invite %s (org %s): email failed", invite_id, org_id, exc_info=True
+        )
+
+
+def _invite_email_body(link: str, *, org_name: str, role: str, inviter: str) -> str:
+    who = inviter or "Someone"
+    return (
+        f"{who} invited you to join {org_name} on Nubi as {role}.\n\n"
+        "To accept, open this link within 14 days and sign in (or create an "
+        "account) with this email address:\n\n"
+        f"{link}\n\n"
+        "If you did not expect this invite, you can ignore this email.\n"
+    )
 
 
 @router.delete("/{org_id}/invites/{invite_id}", status_code=204)
