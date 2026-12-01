@@ -309,8 +309,9 @@ class _Bucket:
         retry_after : int
             0 when allowed; seconds until ~1 token refills when denied.
         """
-        # Refill elapsed tokens (never exceed capacity).
-        elapsed = now - self.last_ts
+        # Refill elapsed tokens (never exceed capacity). Clamp like the Lua
+        # script: *now* can be read just before the bucket was created.
+        elapsed = max(0.0, now - self.last_ts)
         self.last_ts = now
         self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
 
@@ -349,7 +350,15 @@ def _maybe_cleanup(now: float) -> None:
         logger.debug("ratelimit: evicted %d idle buckets", len(stale))
 
 
-def _get_or_create_bucket(key: tuple[str, str], rpm: int) -> _Bucket:
+def _get_or_create_bucket(
+    key: tuple[str, str],
+    rpm: int,
+    *,
+    capacity: float | None = None,
+    refill_rate: float | None = None,
+) -> _Bucket:
+    """*capacity* / *refill_rate*, when given, replace the rpm-derived sizes
+    (for buckets that are not per-minute, e.g. hourly email caps)."""
     b = _buckets.get(key)
     if b is not None:
         return b
@@ -359,9 +368,9 @@ def _get_or_create_bucket(key: tuple[str, str], rpm: int) -> _Bucket:
         if b is None:
             b = _Bucket(
                 # burst ceiling: burst_factor × rpm tokens (e.g. 1.5 × 120 = 180)
-                capacity=max(1.0, _cfg.burst_factor * rpm),
+                capacity=capacity if capacity is not None else max(1.0, _cfg.burst_factor * rpm),
                 # steady-state: rpm tokens per minute → rpm/60 per second
-                refill_rate=rpm / 60.0,
+                refill_rate=refill_rate if refill_rate is not None else rpm / 60.0,
             )
             _buckets[key] = b
     return b
@@ -429,7 +438,14 @@ return {allowed, retry_after}
 
 
 def _redis_consume(
-    client, key: tuple[str, str], rpm: int, now: float
+    client,
+    key: tuple[str, str],
+    rpm: int,
+    now: float,
+    *,
+    capacity: float | None = None,
+    refill_rate: float | None = None,
+    ttl: int | None = None,
 ) -> tuple[bool, int]:
     """Consume one token from the GLOBAL (Redis) bucket for *key*.
 
@@ -437,13 +453,19 @@ def _redis_consume(
     read-refill-decrement is executed atomically by ``_LUA_TOKEN_BUCKET``, so
     the cap is enforced across every process and machine sharing the store.
 
+    *capacity* / *refill_rate* / *ttl*, when given, replace the rpm-derived
+    values. A slow bucket needs a *ttl* of at least its full refill time, or a
+    partly used bucket would expire early and come back full.
+
     Raises whatever the redis client raises on a connection/eval error — the
     caller (``dispatch``) catches it and degrades to the in-process bucket.
     """
     identity, route_class = key
     redis_key = f"{_REDIS_KEY_PREFIX}{identity}:{route_class}"
-    capacity = max(1.0, _cfg.burst_factor * rpm)
-    refill_rate = rpm / 60.0
+    if capacity is None:
+        capacity = max(1.0, _cfg.burst_factor * rpm)
+    if refill_rate is None:
+        refill_rate = rpm / 60.0
     result = client.eval(
         _LUA_TOKEN_BUCKET,
         1,
@@ -451,7 +473,7 @@ def _redis_consume(
         capacity,
         refill_rate,
         now,
-        _REDIS_TTL_S,
+        ttl if ttl is not None else _REDIS_TTL_S,
     )
     # redis returns a list of (possibly bytes/str) integers.
     allowed = int(result[0]) == 1
@@ -656,6 +678,62 @@ def _consume_account(email: str, bucket: str, env: str, default_rpm: int) -> tup
     now = time.monotonic()
     _maybe_cleanup(now)
     return _get_or_create_bucket(key, rpm).consume(now)
+
+
+def consume_invite_email(org_id: str, inviter_id: str, email: str) -> tuple[bool, str | None]:
+    """Decide whether one org invite email may be sent.
+
+    Checks three buckets in order and stops at the first refusal, so a
+    re-invite refused by the cooldown does not use up the hourly allowances:
+
+    1. *email* in *org_id*: one email per ``NUBI_INVITE_EMAIL_COOLDOWN_MINUTES``
+       (default 10) → ``"cooldown"``.
+    2. The inviter, across all their orgs:
+       ``NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR`` (default 20) → ``"limit"``.
+    3. The org: ``NUBI_RATELIMIT_INVITE_EMAILS_PER_ORG_HOUR`` (default 50) → ``"limit"``.
+
+    Returns ``(True, None)`` or ``(False, reason)``. Always allowed when rate
+    limiting is disabled (``NUBI_RATELIMIT_ENABLED``), like the sign-in and
+    reset caps; hosted deployments should keep it on.
+    """
+    if not _cfg.enabled:
+        return True, None
+    address = str(email or "").strip().lower()
+    digest = hashlib.sha256(f"{org_id}:{address}".encode("utf-8")).hexdigest()[:32]
+    cooldown_s = 60 * max(1, _int_env("NUBI_INVITE_EMAIL_COOLDOWN_MINUTES", 10))
+    if not _consume_window(f"invitee:{digest}", "invite-email-cooldown", 1, cooldown_s):
+        return False, "cooldown"
+    per_inviter = max(1, _int_env("NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR", 20))
+    if not _consume_window(f"user:{inviter_id}", "invite-email-inviter", per_inviter, 3600):
+        return False, "limit"
+    per_org = max(1, _int_env("NUBI_RATELIMIT_INVITE_EMAILS_PER_ORG_HOUR", 50))
+    if not _consume_window(f"org:{org_id}", "invite-email-org", per_org, 3600):
+        return False, "limit"
+    return True, None
+
+
+def _consume_window(identity: str, bucket: str, count: int, window_s: int) -> bool:
+    """Take one token from a bucket of *count* tokens that refills fully over
+    *window_s* seconds (no burst factor). Redis when available, else in-process."""
+    key = (identity, bucket)
+    capacity = float(count)
+    refill_rate = count / float(window_s)
+    client = get_redis()
+    if client is not None:
+        try:
+            allowed, _ = _redis_consume(
+                client, key, 0, time.time(),
+                capacity=capacity, refill_rate=refill_rate, ttl=window_s,
+            )
+            return allowed
+        except Exception:  # noqa: BLE001 — degrade to the in-process bucket
+            pass
+    now = time.monotonic()
+    _maybe_cleanup(now)
+    allowed, _ = _get_or_create_bucket(
+        key, 0, capacity=capacity, refill_rate=refill_rate
+    ).consume(now)
+    return allowed
 
 
 def _client_ip(request: Request) -> str | None:
