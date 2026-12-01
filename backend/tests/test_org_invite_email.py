@@ -45,20 +45,26 @@ class _RecordingSender:
 
 
 async def _create(
-    sender, *, existing_pending=False, role="member", email="Invitee@Example.com", user=MANAGER,
-    org_name="Acme",
+    sender, *, existing_pending=False, existing_active=False, role="member",
+    email="Invitee@Example.com", user=MANAGER, org_name="Acme", calls=None,
 ):
-    """Call create_invite; return (response, sender). Waits for the email task."""
+    """Call create_invite; return (response, sender). Waits for the email task.
+
+    existing_pending: an EXPIRED pending invite exists (refreshed in place).
+    existing_active: an UNEXPIRED pending invite exists (409 already_invited).
+    """
     from app.routes import orgs
 
-    calls = []
+    calls = [] if calls is None else calls
 
     async def fake_fetchrow(sql, *args):
         calls.append(sql)
         if "FROM org_members" in sql:
             return None  # not already a member
-        if sql.startswith("SELECT id FROM org_invites"):
-            return {"id": uuid.uuid4()} if existing_pending else None
+        if sql.startswith("SELECT id, (expires_at > now()) AS active FROM org_invites"):
+            if existing_active:
+                return {"id": uuid.uuid4(), "active": True}
+            return {"id": uuid.uuid4(), "active": False} if existing_pending else None
         # INSERT/UPDATE ... RETURNING: echo the generated token back.
         token = args[3] if sql.startswith("INSERT") else args[2]
         return _invite_row(token=token, role=role, email=email.strip().lower())
@@ -99,7 +105,7 @@ async def test_invite_is_emailed_with_frontend_url_link(caplog):
 
 
 @pytest.mark.asyncio
-async def test_reinvite_also_emails_the_new_link():
+async def test_reinviting_an_expired_invite_emails_the_new_link():
     sender = _RecordingSender()
     out, calls = await _create(sender, existing_pending=True, role="admin")
     assert any(c.startswith("UPDATE org_invites") for c in calls)
@@ -149,14 +155,190 @@ async def test_resending_an_expired_invite_renews_it_in_place():
     sender = _RecordingSender()
     out, calls = await _create(sender, existing_pending=True)
 
-    lookup = next(c for c in calls if c.startswith("SELECT id FROM org_invites"))
-    assert "status = 'pending'" in lookup and "expires_at" not in lookup
+    lookup = next(c for c in calls if c.startswith("SELECT id, (expires_at > now()) AS active"))
+    where = lookup.split("WHERE", 1)[1]
+    assert "status = 'pending'" in where and "expires_at" not in where  # expired rows are found
     update = next(c for c in calls if c.startswith("UPDATE org_invites"))
     assert "token = $3" in update
     assert "expires_at = now() + INTERVAL '14 days'" in update
     assert not any(c.startswith("INSERT INTO org_invites") for c in calls)
     assert out.email_queued is True
     assert f"/invite/{out.token}" in sender.sent[0]["body"]
+
+
+@pytest.mark.asyncio
+async def test_create_invite_rejects_an_active_pending_invite():
+    """Re-inviting an address with an unexpired invite would rotate its token
+    and break the link already sent, so it is refused and nothing changes."""
+    from app.errors import AppError
+
+    sender = _RecordingSender()
+    calls: list[str] = []
+    with pytest.raises(AppError) as exc:
+        await _create(sender, existing_active=True, role="admin", calls=calls)
+
+    assert exc.value.status == 409
+    assert exc.value.code == "already_invited"
+    assert "Send email again" in exc.value.message
+    assert not any(c.startswith(("UPDATE", "INSERT")) for c in calls)
+    assert sender.sent == []
+
+
+@pytest.mark.asyncio
+async def test_create_invite_still_refuses_existing_members():
+    from app.errors import AppError
+    from app.routes import orgs
+
+    async def fake_fetchrow(sql, *args):
+        return {"?column?": 1} if "FROM org_members" in sql else None
+
+    with (
+        patch.object(orgs, "_require_manage", new=AsyncMock(return_value={"role": "owner"})),
+        patch.object(orgs, "fetchrow", new=fake_fetchrow),
+        pytest.raises(AppError) as exc,
+    ):
+        await orgs.create_invite(
+            ORG, orgs.CreateInviteIn(email="member@example.com", role="member"), user=MANAGER
+        )
+    assert exc.value.status == 409 and exc.value.code == "already_member"
+
+
+# ── Send email again (same token) ────────────────────────────────────────────
+
+
+async def _send_again(sender, *, row="default", user=MANAGER):
+    """Call send_invite_email for one pending invite; return (out, sqls, execute).
+    *row* None simulates a missing / expired / revoked invite."""
+    from app.routes import orgs
+
+    invite = _invite_row(token="live-token") if row == "default" else row
+    sqls = []
+
+    async def fake_fetchrow(sql, *args):
+        sqls.append(sql)
+        return invite
+
+    execute = AsyncMock()
+    invite_id = str(invite["id"]) if invite else str(uuid.uuid4())
+    with (
+        patch.object(orgs, "_require_manage", new=AsyncMock(return_value={"role": "admin"})),
+        patch.object(orgs, "fetchrow", new=fake_fetchrow),
+        patch.object(orgs, "execute", new=execute),
+        patch.object(orgs, "_get_org_name", new=AsyncMock(return_value="Acme")),
+        patch("app.jobs.report.get_default_sender", return_value=sender),
+    ):
+        out = await orgs.send_invite_email(ORG, invite_id, user=user)
+        pending = list(orgs._invite_email_tasks)
+        if pending:
+            await asyncio.gather(*pending)
+    return out, sqls, execute
+
+
+@pytest.mark.asyncio
+async def test_send_again_emails_the_current_link_and_changes_nothing():
+    from app.config import get_settings
+    from app.routes import orgs
+
+    sender = _RecordingSender()
+    expires = NOW + timedelta(days=5)
+    out, sqls, execute = await _send_again(
+        sender, row=_invite_row(token="live-token", expires_at=expires)
+    )
+
+    assert out.email_queued is True and out.email_skipped is None
+    assert set(orgs.InviteEmailOut.model_fields) == {"email_queued", "email_skipped"}
+    assert len(sender.sent) == 1
+    body = sender.sent[0]["body"]
+    assert f"{get_settings().FRONTEND_URL.rstrip('/')}/invite/live-token" in body
+    # The real expiry, not a fresh "14 days".
+    exp = expires.astimezone(timezone.utc)
+    assert f"before {exp.strftime('%B')} {exp.day}, {exp.year} (UTC)" in body
+    assert "14 days" not in body
+    # Read-only on the invite: one SELECT, no UPDATE / INSERT.
+    assert len(sqls) == 1 and sqls[0].lstrip().upper().startswith("SELECT")
+    assert "status = 'pending'" in sqls[0] and "expires_at > now()" in sqls[0]
+    execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_again_for_expired_missing_or_revoked_invite_is_404():
+    from app.errors import AppError
+
+    sender = _RecordingSender()
+    with pytest.raises(AppError) as exc:
+        await _send_again(sender, row=None)
+    assert exc.value.status == 404
+    assert "Invite them again" in exc.value.message
+    assert sender.sent == []
+
+
+@pytest.mark.asyncio
+async def test_send_again_rejects_a_malformed_invite_id_without_querying():
+    from app.errors import AppError
+    from app.routes import orgs
+
+    fetchrow = AsyncMock()
+    with (
+        patch.object(orgs, "_require_manage", new=AsyncMock(return_value={"role": "owner"})),
+        patch.object(orgs, "fetchrow", new=fetchrow),
+        pytest.raises(AppError) as exc,
+    ):
+        await orgs.send_invite_email(ORG, "not-a-uuid", user=MANAGER)
+    assert exc.value.status == 404
+    fetchrow.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["member", "viewer"])
+async def test_only_managers_can_send_an_invite_email_again(role):
+    from app.errors import AppError
+    from app.routes import orgs
+
+    fetchrow = AsyncMock()
+    with (
+        patch.object(orgs, "_get_user_org_membership", new=AsyncMock(return_value={"role": role})),
+        patch.object(orgs, "fetchrow", new=fetchrow),
+        pytest.raises(AppError) as exc,
+    ):
+        await orgs.send_invite_email(ORG, str(uuid.uuid4()), user=MANAGER)
+    assert exc.value.status == 403
+    fetchrow.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_again_with_email_off_says_so():
+    from app.jobs.report import NullSender
+
+    out, _, execute = await _send_again(NullSender())
+    assert out.email_queued is False and out.email_skipped == "off"
+    execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_again_within_cooldown_is_skipped_without_rotating(limits):
+    sender = _RecordingSender()
+    row = _invite_row(token="live-token")
+    first, _, _ = await _send_again(sender, row=row)
+    second, sqls, execute = await _send_again(sender, row=row)
+
+    assert first.email_queued is True
+    assert second.email_queued is False and second.email_skipped == "cooldown"
+    assert len(sender.sent) == 1
+    assert all(s.lstrip().upper().startswith("SELECT") for s in sqls)
+    execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_again_counts_towards_the_inviter_cap(limits):
+    limits.setenv("NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR", "1")
+    sender = _RecordingSender()
+    first, _, _ = await _send_again(sender, row=_invite_row(email="a@example.com"))
+    second, _, execute = await _send_again(sender, row=_invite_row(email="b@example.com"))
+
+    assert first.email_queued is True
+    assert second.email_skipped == "limit"
+    assert len(sender.sent) == 1
+    execute.assert_not_awaited()
 
 
 # ── Hostile org / inviter names ──────────────────────────────────────────────
@@ -230,17 +412,17 @@ def limits(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_burst_reinvite_sends_one_email_but_always_rotates(limits, caplog):
+async def test_new_invites_to_one_address_in_a_burst_send_one_email(limits, caplog):
+    """E.g. invite, revoke, invite again within the cooldown: every invite is
+    created with its own link, but only the first is emailed."""
     sender = _RecordingSender()
     with caplog.at_level(logging.INFO, logger="app.routes.orgs"):
-        outs = [await _create(sender, existing_pending=True) for _ in range(3)]
+        outs = [await _create(sender) for _ in range(3)]
 
     assert len(sender.sent) == 1
     assert [o.email_queued for o, _ in outs] == [True, False, False]
     assert [o.email_skipped for o, _ in outs] == [None, "cooldown", "cooldown"]
-    tokens = [o.token for o, _ in outs]
-    assert len(set(tokens)) == 3  # every re-invite still rotates the link
-    assert all(any(c.startswith("UPDATE org_invites") for c in calls) for _, calls in outs)
+    assert len({o.token for o, _ in outs}) == 3
     assert "email skipped (cooldown)" in caplog.text
 
 
