@@ -563,7 +563,7 @@ def get_integration_store() -> IntegrationStore:
 # ---------------------------------------------------------------------------
 
 
-async def channels_for_org(org_id: str) -> list[Any]:
+async def channels_for_org(org_id: str, *, sender: Any = None) -> list[Any]:
     """Build a live ``Channel`` for every ENABLED integration of *org_id*.
 
     For each enabled integration: merge its non-secret config + decrypted secret
@@ -579,6 +579,10 @@ async def channels_for_org(org_id: str) -> list[Any]:
     ----------
     org_id:
         UUID string of the organisation whose channels to resolve.
+    sender:
+        Optional ``EmailSender`` for email channels. ``None`` keeps the
+        ``get_channel`` default (``NullSender``, no real delivery); alerts pass
+        ``get_default_sender(purpose="alert")``.
 
     Returns
     -------
@@ -614,6 +618,8 @@ async def channels_for_org(org_id: str) -> list[Any]:
             continue
 
         merged = merged_channel_config(kind, row.get("config") or {}, secret)
+        if sender is not None:
+            merged["sender"] = sender
         ch = get_channel(_channel_kind_for(kind), merged)
         if isinstance(ch, NullChannel):
             # Incomplete config/secret — skip it.

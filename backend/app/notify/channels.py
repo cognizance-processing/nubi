@@ -148,6 +148,85 @@ class EmailChannel:
                 attachment_data=text.encode("utf-8"),
             )
 
+    def send_alert(
+        self, event: dict[str, Any], text: str, image_png: bytes | None = None
+    ) -> None:
+        """Send an alert *event* as multipart HTML + plain text.
+
+        Subject, plain part (also the ``alert.txt`` attachment) and HTML card
+        are all built from the structured *event* fields, with no chat markup.
+        *text* (``format_alert_text(event)``) is used only if the plain part
+        cannot be built, so delivery never depends on the email formatting. If
+        the HTML cannot be built the email still goes out as plain text.
+        ``notify_alert`` calls this instead of ``send`` when a channel has it.
+        """
+        if not self.recipient:
+            logger.warning("EmailChannel.send_alert called but recipient is not set.")
+            return
+
+        from app.email.templates import (  # noqa: PLC0415
+            alert_headline,
+            format_alert_email_plain,
+            inline_images,
+            render_alert_email,
+        )
+
+        label = str(event.get("name") or event.get("id") or "unknown")
+        subject = f"{self.subject_prefix} {alert_headline(event.get('kind'), event.get('status'))}: {label}"[:160]
+        cta_url = _flows_url()
+        try:
+            text = format_alert_email_plain(event, cta_url=cta_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Alert email plain text failed, using alert text kind=%s id=%s status=%s: %s",
+                event.get("kind"), event.get("id"), event.get("status"), exc,
+            )
+
+        html: str | None = None
+        images: dict[str, bytes] | None = None
+        try:
+            html = render_alert_email(
+                kind=event.get("kind"),
+                status=event.get("status"),
+                name=event.get("name"),
+                run_id=event.get("id"),
+                org_id=event.get("org_id"),
+                error=event.get("error"),
+                cta_url=cta_url,
+            )
+            images = inline_images()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Alert email HTML render failed, sending plain text kind=%s id=%s status=%s: %s",
+                event.get("kind"), event.get("id"), event.get("status"), exc,
+            )
+            html = images = None
+
+        if image_png is not None:
+            name, data = "chart.png", image_png
+        else:
+            name, data = "alert.txt", text.encode("utf-8")
+        self.sender.send(
+            to=self.recipient,
+            subject=subject,
+            body=text,
+            attachment_name=name,
+            attachment_data=data,
+            html=html,
+            inline_images=images,
+        )
+
+
+def _flows_url() -> str | None:
+    """``FRONTEND_URL/flows``, or ``None`` when no base URL is configured."""
+    try:
+        from app.config import get_settings  # noqa: PLC0415
+
+        base = str(getattr(get_settings(), "FRONTEND_URL", "") or "").strip().rstrip("/")
+    except Exception:  # noqa: BLE001
+        return None
+    return f"{base}/flows" if base else None
+
 
 # ---------------------------------------------------------------------------
 # Factory
