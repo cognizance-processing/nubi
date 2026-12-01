@@ -188,6 +188,11 @@ from app.routes.bootstrap import router as bootstrap_router  # noqa: E402
 
 api_router.include_router(bootstrap_router)
 
+# Dev-only transactional email previews (404 when ENV=production). Temporary.
+from app.routes.email_previews import router as email_previews_router  # noqa: E402
+
+api_router.include_router(email_previews_router)
+
 # Query authoring tools (validate / complete / schema) — standalone router,
 # included explicitly. Registered before the /{resource} catch-all.
 from app.routes.query_tools import router as query_tools_router  # noqa: E402
