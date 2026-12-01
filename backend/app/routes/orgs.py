@@ -40,7 +40,7 @@ import logging
 import re
 import secrets
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
@@ -173,6 +173,27 @@ class DeleteOrgIn(BaseModel):
 VALID_ROLES = ("owner", "admin", "member", "viewer")
 MANAGE_ROLES = ("owner", "admin")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Control characters (incl. CR/LF) and Unicode line/paragraph separators.
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f  ]")
+
+
+def _reject_control_chars(name: str) -> None:
+    """Org names are shown in email subjects and headers: no line breaks or
+    other control characters."""
+    if _CONTROL_RE.search(name or ""):
+        raise AppError(
+            "invalid_request", "Org name cannot contain line breaks or control characters.", 400
+        )
+
+
+def _email_display(value: Any, limit: int = 80) -> str:
+    """One-line, length-capped text for an email subject/body. Control
+    characters become spaces (a CR/LF would make the Subject header invalid),
+    whitespace runs collapse, and anything over *limit* is cut with '...'."""
+    text = " ".join(_CONTROL_RE.sub(" ", str(value or "")).split())
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return text
 
 
 class MemberOut(BaseModel):
@@ -210,6 +231,10 @@ class CreatedInviteOut(InviteOut):
     # for invites (no SMTP_HOST, or EMAIL_ALLOWED_PURPOSES leaves out
     # org_invite) — the admin has to share the link themselves.
     email_queued: bool = False
+    # Why no email was queued (None when one was): "off" (outbound email is
+    # off for invites), "cooldown" (this address was emailed a few minutes
+    # ago) or "limit" (the inviter's or org's hourly invite email cap).
+    email_skipped: Literal["off", "cooldown", "limit"] | None = None
 
 
 class InviteLinkOut(BaseModel):
@@ -512,6 +537,7 @@ async def create_org(
     -------
     201 {id, name, role}
     """
+    _reject_control_chars(body.name)
     user_id = str(user["id"])
     org_id = str(uuid.uuid4())
 
@@ -591,6 +617,7 @@ async def patch_org(
         name = body.name.strip()
         if not name:
             raise AppError("invalid_request", "Org name cannot be empty.", 400)
+        _reject_control_chars(name)
         updates.append(f"name = ${idx}")
         values.append(name)
         idx += 1
@@ -855,7 +882,13 @@ async def create_invite(
     Returns the invite incl. its `token`; the frontend builds the accept link
     (`/invite/<token>`). The invite email (purpose ``org_invite``) is sent in
     the background when outbound email is on; ``email_queued`` says whether a
-    send was queued, not whether it was delivered."""
+    send was queued, not whether it was delivered.
+
+    The invite is always created (or its token rotated) first. The email is
+    then skipped, never refused with 429, when this address was emailed in the
+    last few minutes or the inviter's / org's hourly cap is used up
+    (``consume_invite_email``); ``email_skipped`` gives the reason and the
+    admin shares the link themselves."""
     manager = await _require_manage(str(user["id"]), org_id)
     email = body.email.strip().lower()
     if not _EMAIL_RE.match(email):
@@ -896,15 +929,18 @@ async def create_invite(
             org_id, email, body.role, token, str(user["id"]),
         )
     out = _invite_row_to_out(dict(row), with_token=True)
-    queued = _queue_invite_email(
+    skipped = _queue_invite_email(
         invite_id=out.id,
         org_id=org_id,
+        inviter_id=str(user["id"]),
         to=out.email,
         token=token,
         role=out.role,
         inviter=str(user.get("name") or user.get("email") or "").strip(),
     )
-    return CreatedInviteOut(**out.model_dump(), email_queued=queued)
+    return CreatedInviteOut(
+        **out.model_dump(), email_queued=skipped is None, email_skipped=skipped
+    )
 
 
 @router.get("/{org_id}/invites/{invite_id}/link", response_model=InviteLinkOut)
@@ -941,16 +977,21 @@ _invite_email_tasks: set[asyncio.Task[None]] = set()
 
 
 def _queue_invite_email(
-    *, invite_id: str, org_id: str, to: str, token: str, role: str, inviter: str
-) -> bool:
+    *, invite_id: str, org_id: str, inviter_id: str, to: str, token: str, role: str,
+    inviter: str,
+) -> Literal["off", "cooldown", "limit"] | None:
     """Queue the invite email in the background. Never raises.
 
-    Returns True when the send was queued with a real mail transport (not that
-    it was delivered), False when it was skipped because outbound email is off
-    for ``org_invite`` (no SMTP_HOST, or EMAIL_ALLOWED_PURPOSES leaves it out).
+    Returns None when the send was queued with a real mail transport (not that
+    it was delivered), otherwise why it was skipped: ``"off"`` when outbound
+    email is off for ``org_invite`` (no SMTP_HOST, or EMAIL_ALLOWED_PURPOSES
+    leaves it out) or queuing failed, ``"cooldown"`` / ``"limit"`` when
+    ``consume_invite_email`` refuses. The caps are only counted when a real
+    transport exists, so they track emails, not API calls.
     """
     try:
         from app.jobs.report import NullSender, get_default_sender  # noqa: PLC0415
+        from app.middleware.ratelimit import consume_invite_email  # noqa: PLC0415
 
         sender = get_default_sender(purpose="org_invite")
         if isinstance(sender, NullSender):
@@ -959,7 +1000,17 @@ def _queue_invite_email(
                 "org_invite (SMTP_HOST is not set, or EMAIL_ALLOWED_PURPOSES leaves it out)",
                 invite_id, org_id,
             )
-            return False
+            return "off"
+        allowed, reason = consume_invite_email(org_id, inviter_id, to)
+        if not allowed:
+            logger.info(
+                "org invite %s (org %s): email skipped (%s): %s",
+                invite_id, org_id, reason,
+                "this address was emailed an invite in the last few minutes"
+                if reason == "cooldown"
+                else "hourly invite email cap reached for the inviter or org",
+            )
+            return reason  # type: ignore[return-value]
         task = asyncio.create_task(
             _send_org_invite(sender, invite_id=invite_id, org_id=org_id, to=to,
                              token=token, role=role, inviter=inviter)
@@ -967,10 +1018,10 @@ def _queue_invite_email(
         _invite_email_tasks.add(task)
         task.add_done_callback(_invite_email_tasks.discard)
         logger.info("org invite %s (org %s): email queued", invite_id, org_id)
-        return True
+        return None
     except Exception:
         logger.exception("org invite %s (org %s): could not queue email", invite_id, org_id)
-        return False
+        return "off"
 
 
 async def _send_org_invite(
@@ -980,7 +1031,9 @@ async def _send_org_invite(
     try:
         from app.config import get_settings  # noqa: PLC0415
 
-        org_name = await _get_org_name(org_id) or "an organization"
+        # Cleaned: a CR/LF in the name would make the Subject header invalid
+        # and the send fail after email_queued was already reported.
+        org_name = _email_display(await _get_org_name(org_id)) or "an organization"
         link = f"{get_settings().FRONTEND_URL.rstrip('/')}/invite/{token}"
         await asyncio.to_thread(
             sender.send,
@@ -995,7 +1048,8 @@ async def _send_org_invite(
 
 
 def _invite_email_body(link: str, *, org_name: str, role: str, inviter: str) -> str:
-    who = inviter or "Someone"
+    who = _email_display(inviter) or "Someone"
+    org_name = _email_display(org_name) or "an organization"
     return (
         f"{who} invited you to join {org_name} on Nubi as {role}.\n\n"
         "To accept, open this link within 14 days and sign in (or create an "

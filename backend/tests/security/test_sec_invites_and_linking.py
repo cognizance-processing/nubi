@@ -90,6 +90,29 @@ async def test_org_invite_listing_does_not_return_tokens():
 
 
 @pytest.mark.asyncio
+async def test_org_invite_listing_keeps_expired_pending_invites():
+    """Expired pending invites stay listed (the UI marks them Expired and
+    offers Resend); their expires_at is returned, their token is not."""
+    from app.routes import orgs
+
+    expired = _invite(expires_at=NOW - timedelta(days=1), token="old-secret")
+    active = _invite(email="other@example.com")
+    fetch = AsyncMock(return_value=[expired, active])
+    with (
+        patch.object(orgs, "_require_manage", new=AsyncMock(return_value={"role": "owner"})),
+        patch.object(orgs, "fetch", new=fetch),
+    ):
+        out = await orgs.list_invites(ORG, user={"id": str(uuid.uuid4())})
+
+    sql = fetch.await_args.args[0]
+    assert "status = 'pending'" in sql and "expires_at >" not in sql
+    assert [i.email for i in out.invites] == ["invitee@example.com", "other@example.com"]
+    assert out.invites[0].expires_at == expired["expires_at"].isoformat()
+    assert all(i.token is None for i in out.invites)
+    assert "old-secret" not in out.model_dump_json()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("role,status", [("member", 403), ("viewer", 403)])
 async def test_only_managers_can_read_an_invite_link(role, status):
     from app.errors import AppError
