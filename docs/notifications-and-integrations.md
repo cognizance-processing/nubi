@@ -25,6 +25,23 @@ on top. Alongside email, Nubi ships an in-app **notifications feed** and
   integration, if configured. A channel or push failure is best-effort and
   never raises.
 
+## Alert emails
+
+Flow, task and job failures (`notify_alert`) email `ALERT_EMAIL_RECIPIENT` and
+the org's email integration. Each alert is multipart: a branded HTML card
+(heading such as "Flow run failed", name, status, run ID, org, the error and an
+**Open flows** button to `{FRONTEND_URL}/flows`) plus a plain-text version of
+the same fields for clients that do not show HTML, attached as `alert.txt` (or
+a chart PNG when the alert has one). The subject reads
+`[Nubi Alert] Flow run failed: <name>`. If the
+HTML cannot be built the plain-text email is still sent.
+
+Alerts go through the outbound SMTP settings with the `alert` purpose (see
+[Self-hosting](self-host.md)): with no `SMTP_HOST`, or an
+`EMAIL_ALLOWED_PURPOSES` that leaves out `alert`, they are recorded but not
+delivered. The integration's own `smtp_*` fields are not used yet; mail goes
+through the app SMTP server.
+
 ## Why not Slack / WhatsApp / Teams / Google Chat
 
 A small embedded-BI team doesn't carry the maintenance surface of four

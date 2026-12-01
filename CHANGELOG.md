@@ -76,7 +76,21 @@ Conventions:
   plain-text and HTML parts instead of sending a blank plain-text part. If the
   HTML cannot be built,
   invoice and report emails still go out as plain text with the attachment.
-  Alerts are unchanged (plain text).
+- **Alert emails use the HTML card and are really sent.** Flow, task and job
+  failure alerts (`notify_alert`, to `ALERT_EMAIL_RECIPIENT` and the org's
+  email integration) are now multipart HTML + plain text: a heading such as
+  "Flow run failed", the name, status, run ID and org, the error (escaped,
+  first 500 characters) and an **Open flows** button to `{FRONTEND_URL}/flows`.
+  The subject is now `[Nubi Alert] <kind> <status>: <name>` (for example
+  `[Nubi Alert] Flow run failed: My Flow`), and the plain-text part and the
+  `alert.txt` attachment are a matching plain summary (headline, name, status,
+  run ID, org, error and the flows link) instead of the chat-style text with
+  emoji codes and `*bold*`. A `chart.png` is still attached when given. If the
+  HTML cannot be built the alert still goes out as plain text. Alert emails were previously always handed to the
+  no-op `NullSender`; they now use the SMTP settings with the new `alert`
+  purpose, so a deployment with `SMTP_HOST` and an alert recipient starts
+  receiving them. List purposes in `EMAIL_ALLOWED_PURPOSES` without `alert`
+  to keep them off. Watch and `notify_event` emails are unchanged.
 - **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc
   gradient** toggle with **Start** / **End** colours (low→high), or a single
   **Arc color** when off, plus an **Arc ends** control (Auto / Flat / Round).
