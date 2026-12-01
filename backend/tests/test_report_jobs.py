@@ -294,6 +294,19 @@ class TestSendReport:
         send_report(sender, target, rendered=b"pdf bytes")
         assert sender.sent[0]["attachment_name"] == "report.pdf"
 
+    def test_plain_subject_and_body_pass_through_unchanged(self):
+        """HTML is added alongside; the plain subject/body stay byte-identical."""
+        sender = NullSender()
+        body = "Hi team,\n\nThe weekly numbers are attached.\r\n-- Ops <ops@x.com>"
+        target = self._minimal_target(["alice@example.com"])
+        target["subject"] = "Nubi Report: Sales & Ops"
+        target["body"] = body
+        send_report(sender, target, rendered="col\n1\n")
+        sent = sender.sent[0]
+        assert sent["subject"] == "Nubi Report: Sales & Ops"
+        assert sent["body"] == body
+        assert sent["html"]
+
     def test_null_sender_attachment_data_preserved(self):
         sender = NullSender()
         rendered = "col\n1\n2\n"
@@ -407,6 +420,21 @@ class TestExecuteJobReport:
         assert len(real_null_sender.sent) == len(recipients)
         sent_tos = {r["to"] for r in real_null_sender.sent}
         assert sent_tos == set(recipients)
+
+    def test_report_job_email_links_to_board_and_names_it(self):
+        """The executor's target reaches send_report with board_id + board_name:
+        the HTML has the /d/<board_id> CTA and an empty body gets the default."""
+        board = _make_board()
+        job = _make_report_job(board_id=board["id"], recipients=["a@x.com"])
+        job["target"]["body"] = ""
+        sender = NullSender()
+        with _patch_resolve_board(board):
+            with patch("app.jobs.report.get_default_sender", return_value=sender):
+                run = execute_job(job)
+        assert run["status"] == "success", run["message"]
+        sent = sender.sent[0]
+        assert f'/d/{board["id"]}"' in sent["html"]
+        assert sent["body"] == f'Here is your scheduled Nubi report for "{board["name"]}".'
 
     def test_report_job_message_contains_recipient_count(self):
         board = _make_board()
