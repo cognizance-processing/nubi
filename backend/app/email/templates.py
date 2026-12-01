@@ -1,0 +1,164 @@
+"""HTML bodies for transactional email.
+
+Each ``render_*`` function returns the ``text/html`` part of a
+``multipart/alternative`` message; the caller still sends its plain-text body
+as the ``text/plain`` part. Layout is table-based with inline styles so it
+renders in mail clients that strip ``<style>`` blocks. Every dynamic value is
+HTML-escaped exactly once, here.
+
+The header logo is an inline image referenced as ``cid:`` + :data:`LOGO_CID`;
+pass :func:`inline_images` to the sender so it travels inside the message
+(``multipart/related``) rather than being fetched from a URL.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from html import escape
+from pathlib import Path
+
+#: Content-ID of the header logo (RFC 2392 ``id-left@id-right`` form).
+LOGO_CID = "nubi-logo@nubi.email"
+# [mark]ubi lockup, rendered from public/brand/nubi-lockup.svg at 2x (150x54).
+_LOGO_PATH = Path(__file__).parent / "assets" / "nubi-lockup@2x.png"
+_LOGO_W, _LOGO_H = 75, 27  # display size: brand README header size 26
+
+# Design tokens (light), from src/index.css.
+_INK = "#0b0c0e"
+_MUTED = "#4f545e"
+_ACCENT = "#1f4fd1"
+_FRAME = "#eceef1"
+_SHEET = "#ffffff"
+_RULE = "#e3e5e9"
+_FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif"
+
+
+@lru_cache(maxsize=1)
+def logo_png() -> bytes:
+    """PNG bytes of the header logo."""
+    return _LOGO_PATH.read_bytes()
+
+
+def inline_images() -> dict[str, bytes]:
+    """Inline PNGs the rendered HTML references, keyed by Content-ID."""
+    return {LOGO_CID: logo_png()}
+
+
+def with_article(word: str) -> str:
+    """``"admin"`` -> ``"an admin"``, ``"member"`` -> ``"a member"``.
+
+    Goes by the first letter, which is right for the org roles (owner, admin,
+    member, viewer).
+    """
+    return f"{'an' if word[:1].lower() in 'aeiou' else 'a'} {word}"
+
+
+def _layout(*, title: str, preheader: str, body_html: str) -> str:
+    """Wrap *body_html* (already escaped) in the shared card layout."""
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>{escape(title)}</title>
+</head>
+<body style="margin:0;padding:0;background-color:{_FRAME};">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">{escape(preheader)}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:{_FRAME};">
+<tr><td align="center" style="padding:32px 16px;">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:560px;background-color:{_SHEET};border:1px solid {_RULE};border-radius:2px;">
+<tr><td style="padding:24px 32px;border-bottom:1px solid {_RULE};font-family:{_FONT};font-size:18px;font-weight:700;letter-spacing:-0.01em;color:{_INK};"><img src="cid:{LOGO_CID}" width="{_LOGO_W}" height="{_LOGO_H}" alt="Nubi" style="display:block;border:0;outline:none;text-decoration:none;width:{_LOGO_W}px;height:{_LOGO_H}px;font-family:{_FONT};font-size:18px;font-weight:700;color:{_INK};"></td></tr>
+<tr><td style="padding:32px;font-family:{_FONT};font-size:15px;line-height:1.6;color:{_INK};">
+{body_html}
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>
+"""
+
+
+def _p(html_text: str, *, muted: bool = False) -> str:
+    color = _MUTED if muted else _INK
+    size = "13px" if muted else "15px"
+    return f'<p style="margin:0 0 16px;font-size:{size};color:{color};">{html_text}</p>'
+
+
+def _button(href: str, label: str) -> str:
+    """Ink CTA button plus the raw URL as a copyable fallback.
+
+    *href* is the raw URL; it is escaped once for both the attribute and the
+    visible fallback text.
+    """
+    url = escape(href, quote=True)
+    return (
+        '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 24px;">'
+        f'<tr><td style="background-color:{_INK};border-radius:2px;">'
+        f'<a href="{url}" style="display:inline-block;padding:12px 20px;font-family:{_FONT};'
+        f'font-size:15px;font-weight:600;color:#ffffff;text-decoration:none;">{escape(label)}</a>'
+        "</td></tr></table>"
+        + _p(
+            "Or paste this link into your browser:<br>"
+            f'<a href="{url}" style="color:{_ACCENT};word-break:break-all;">{url}</a>',
+            muted=True,
+        )
+    )
+
+
+def render_password_reset(link: str, *, minutes: int) -> str:
+    """HTML part of the password-reset email."""
+    body = (
+        f'<h1 style="margin:0 0 16px;font-size:22px;line-height:1.3;color:{_INK};">Reset your password</h1>'
+        + _p("Someone asked to reset the password of the Nubi account with this email address.")
+        + _p(f"To choose a new password, open this link within {int(minutes)} minutes.")
+        + _button(link, "Choose a new password")
+        + _p(
+            "The link works once. If you did not ask for this, ignore this email; "
+            "your password has not changed.",
+            muted=True,
+        )
+    )
+    return _layout(
+        title="Reset your Nubi password",
+        preheader=f"This link works once and expires in {int(minutes)} minutes.",
+        body_html=body,
+    )
+
+
+def _invite_when_clause(expires_at: str | None) -> str:
+    when = "within 14 days"
+    if expires_at:
+        from datetime import datetime, timezone
+
+        try:
+            dt = datetime.fromisoformat(str(expires_at)).astimezone(timezone.utc)
+            when = f"before {dt.strftime('%B')} {dt.day}, {dt.year} (UTC)"
+        except ValueError:
+            pass
+    return when
+
+
+def render_org_invite(
+    link: str, *, org_name: str, role: str, inviter: str, expires_at: str | None = None
+) -> str:
+    """HTML part of the org member invite email."""
+    who = escape(inviter or "Someone")
+    org = escape(org_name)
+    when = _invite_when_clause(expires_at)
+    body = (
+        f'<h1 style="margin:0 0 16px;font-size:22px;line-height:1.3;color:{_INK};">Join {org} on Nubi</h1>'
+        + _p(f"{who} invited you to join <strong>{org}</strong> on Nubi as {escape(with_article(role))}.")
+        + _p(
+            f"To accept, open this link {escape(when)} and sign in (or create an "
+            "account) with this email address."
+        )
+        + _button(link, "Accept invite")
+        + _p("If you did not expect this invite, you can ignore this email.", muted=True)
+    )
+    return _layout(
+        title=f"You're invited to join {org_name} on Nubi",
+        preheader=f"Accept {when} using this email address.",
+        body_html=body,
+    )
