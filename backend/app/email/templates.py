@@ -192,6 +192,41 @@ def render_invoice(
     )
 
 
+def _text_paragraphs(text: str) -> str:
+    """Plain *text* as escaped ``<p>`` blocks: blank lines split paragraphs,
+    single newlines become ``<br>``."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    blocks = [b.strip("\n") for b in text.split("\n\n") if b.strip()]
+    return "".join(_p("<br>".join(escape(line) for line in b.split("\n"))) for b in blocks)
+
+
+def render_report_email(
+    *,
+    subject: str,
+    body_plain: str,
+    fmt: str,
+    dashboard_url: str | None = None,
+) -> str:
+    """HTML part of a scheduled / flow report email.
+
+    *body_plain* is the job's plain-text body (often user-written); it is
+    treated as text, HTML-escaped, with line breaks kept. *dashboard_url*, when
+    given, adds an "Open dashboard" button.
+    """
+    attachment = f"report.{fmt}"
+    body = (
+        f'<h1 style="margin:0 0 16px;font-size:22px;line-height:1.3;color:{_INK};">Your report is ready</h1>'
+        + _text_paragraphs(body_plain)
+        + _p(f"Report attached as <strong>{escape(attachment)}</strong>.")
+        + (_button(dashboard_url, "Open dashboard") if dashboard_url else "")
+    )
+    return _layout(
+        title=subject,
+        preheader=f"{attachment} attached.",
+        body_html=body,
+    )
+
+
 def invite_when_clause(expires_at: str | None) -> str:
     """``"before March 3, 2027 (UTC)"`` from *expires_at*, else ``"within 14 days"``.
 
