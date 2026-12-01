@@ -44,7 +44,6 @@
  *   /d/:id          → DashboardViewPage (ProtectedRoute, full viewport)
  *   /dashboard      → redirect → /home
  *   /dev/illustrations → IllustrationGallery
- *   /dev/emails     → EmailPreview (ProtectedRoute; dev only)
  *   *               → NotFound
  *
  * EE mount
@@ -131,7 +130,6 @@ const AdminAuditPage = lazy(() => import('./pages/admin/AdminAuditPage.jsx'))
 // Dev
 // Dev-only: the DEV guard lets the bundler drop the import() (and the gallery chunk) from production builds.
 const IllustrationGallery = import.meta.env.DEV ? lazy(() => import('./pages/dev/IllustrationGallery.jsx')) : null
-const EmailPreview = import.meta.env.DEV ? lazy(() => import('./pages/dev/EmailPreview.jsx')) : null
 
 // ---------------------------------------------------------------------------
 // EE dynamic mount (open-core boundary — NO static import of src/ee)
@@ -456,9 +454,6 @@ export default function App() {
         />
         {/* ── Dev only ─────────────────────────────────────────────────── */}
         {IllustrationGallery && <Route path="dev/illustrations" element={<IllustrationGallery />} />}
-        {EmailPreview && (
-          <Route path="dev/emails" element={<ProtectedRoute><EmailPreview /></ProtectedRoute>} />
-        )}
 
         {/* ── Catch-all ────────────────────────────────────────────────── */}
         <Route path="*" element={<NotFound />} />
