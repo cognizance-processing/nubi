@@ -90,6 +90,82 @@ async def test_org_invite_listing_does_not_return_tokens():
 
 
 @pytest.mark.asyncio
+async def test_org_invite_listing_keeps_expired_pending_invites():
+    """Expired pending invites stay listed (the UI marks them Expired and
+    offers Resend); their expires_at is returned, their token is not."""
+    from app.routes import orgs
+
+    expired = _invite(expires_at=NOW - timedelta(days=1), token="old-secret")
+    active = _invite(email="other@example.com")
+    fetch = AsyncMock(return_value=[expired, active])
+    with (
+        patch.object(orgs, "_require_manage", new=AsyncMock(return_value={"role": "owner"})),
+        patch.object(orgs, "fetch", new=fetch),
+    ):
+        out = await orgs.list_invites(ORG, user={"id": str(uuid.uuid4())})
+
+    sql = fetch.await_args.args[0]
+    assert "status = 'pending'" in sql and "expires_at >" not in sql
+    assert [i.email for i in out.invites] == ["invitee@example.com", "other@example.com"]
+    assert out.invites[0].expires_at == expired["expires_at"].isoformat()
+    assert all(i.token is None for i in out.invites)
+    assert "old-secret" not in out.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,status", [("member", 403), ("viewer", 403)])
+async def test_only_managers_can_read_an_invite_link(role, status):
+    from app.errors import AppError
+    from app.routes import orgs
+
+    fetchrow = AsyncMock(return_value={"token": "secret-token"})
+    with (
+        patch.object(orgs, "_get_user_org_membership", new=AsyncMock(return_value={"role": role})),
+        patch.object(orgs, "fetchrow", new=fetchrow),
+    ):
+        with pytest.raises(AppError) as exc:
+            await orgs.get_invite_link(ORG, str(uuid.uuid4()), user={"id": str(uuid.uuid4())})
+    assert exc.value.status == status
+    fetchrow.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_invite_link_is_read_only_and_never_rotates():
+    from app.routes import orgs
+
+    fetchrow = AsyncMock(return_value={"token": "secret-token"})
+    execute = AsyncMock(return_value="OK")
+    invite_id = str(uuid.uuid4())
+    with (
+        patch.object(orgs, "_require_manage", new=AsyncMock(return_value={"role": "admin"})),
+        patch.object(orgs, "fetchrow", new=fetchrow),
+        patch.object(orgs, "execute", new=execute),
+    ):
+        out = await orgs.get_invite_link(ORG, invite_id, user={"id": str(uuid.uuid4())})
+    assert out.token == "secret-token"
+    sql, *args = fetchrow.await_args.args
+    assert sql.lstrip().upper().startswith("SELECT")
+    assert "status = 'pending'" in sql and "org_id" in sql
+    assert args == [invite_id, ORG]
+    execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invite_id", [str(uuid.uuid4()), "not-a-uuid"])
+async def test_invite_link_404s_for_missing_or_non_pending(invite_id):
+    from app.errors import AppError
+    from app.routes import orgs
+
+    with (
+        patch.object(orgs, "_require_manage", new=AsyncMock(return_value={"role": "owner"})),
+        patch.object(orgs, "fetchrow", new=AsyncMock(return_value=None)),
+    ):
+        with pytest.raises(AppError) as exc:
+            await orgs.get_invite_link(ORG, invite_id, user={"id": str(uuid.uuid4())})
+    assert exc.value.status == 404
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("verified,expect_token", [(False, False), (True, True)])
 async def test_my_invites_only_carry_the_link_for_a_verified_address(verified, expect_token):
     from app.routes import auth

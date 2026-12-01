@@ -197,6 +197,7 @@ ALLOWED = [
 REFUSED = [
     ("DELETE", "/orgs/o1"), ("PATCH", "/orgs/o1"), ("POST", "/orgs"), ("DELETE", "/projects/p1"),
     ("POST", "/orgs/o1/invites"), ("DELETE", "/orgs/o1/members/u1"), ("GET", "/orgs/o1/invites"),
+    ("POST", "/orgs/o1/invites/i1/send-email"),
     ("POST", "/connectors"), ("PUT", "/connectors/c1"), ("DELETE", "/connectors/c1"), ("POST", "/connectors/c1/test"),
     ("POST", "/datastores"), ("PUT", "/datastores/d1"), ("DELETE", "/datastores/d1"),
     ("GET", "/git/history"), ("POST", "/git/sync"), ("POST", "/git/connect"), ("POST", "/environments/e1/git/push"),

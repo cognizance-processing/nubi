@@ -23,10 +23,42 @@ Conventions:
   no password get no link. Needs `SMTP_HOST` (and `SMTP_FROM`). **Apply
   migrations 0034 and 0035 before starting the new API.**
 - **Email allow-list.** `EMAIL_ALLOWED_PURPOSES` limits which kinds of email an
-  environment really sends: `password_reset`, `report` and `invoice`,
+  environment really sends: `password_reset`, `report`, `invoice` and `org_invite`,
   comma-separated. Empty, the default, sends all of them as before. With
   `password_reset` alone, reset links go out but report runs, report flow steps
   and invoices send nothing.
+- **Org invite emails.** Inviting a teammate (or re-inviting after expiry) now emails
+  the accept link (`{FRONTEND_URL}/invite/{token}`) in the background, as email
+  purpose `org_invite`. `POST /orgs/{id}/invites` returns `email_queued`: true
+  when a send was queued with a real mail transport, which does not confirm
+  delivery. Settings → Members says whether an email went out or the link must
+  be shared by hand. **Hosted environments that set
+  `EMAIL_ALLOWED_PURPOSES=password_reset` must add `org_invite` to send invites.**
+- **Invite email limits.** Invite emails are capped: one per address per org
+  every `NUBI_INVITE_EMAIL_COOLDOWN_MINUTES` (10), and per hour
+  `NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR` (20) per inviter and
+  `NUBI_RATELIMIT_INVITE_EMAILS_PER_ORG_HOUR` (50) per org. Over a cap the invite
+  is still created but no email is sent;
+  `POST /orgs/{id}/invites` returns `email_queued: false` with
+  `email_skipped: "cooldown"` or `"limit"` (`"off"` when email is off for
+  invites), and Settings → Members says to copy the link. The caps use the
+  rate limiter (Redis when configured) and apply only while
+  `NUBI_RATELIMIT_ENABLED` is on; keep it on in hosted environments.
+- **No duplicate invites.** `POST /orgs/{id}/invites` now returns 409
+  `already_invited` for an address that already has an unexpired pending
+  invite, instead of silently replacing its link (which broke the link already
+  sent). Use that invite's Send email again or Copy link, or revoke it first to
+  change the role. Expired pending invites are still refreshed in place (new
+  link, 14 more days), which is what **Resend** does. Settings → Members warns
+  before submitting when the address is already invited or already a member.
+- **Send an invite email again.** `POST /orgs/{id}/invites/{inviteId}/send-email`
+  (owner or admin) emails a pending, unexpired invite's current link again,
+  without changing its token or expiry, and returns `email_queued` /
+  `email_skipped` under the usual invite email limits. Settings → Members adds
+  **Send email again** next to **Copy link**. Invite emails now state the real
+  expiry date instead of "within 14 days".
+- **Invite link endpoint.** `GET /orgs/{id}/invites/{inviteId}/link` (owner or
+  admin) returns a pending invite's current link token without changing it.
 - **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc
   gradient** toggle with **Start** / **End** colours (low→high), or a single
   **Arc color** when off, plus an **Arc ends** control (Auto / Flat / Round).
@@ -95,6 +127,14 @@ Conventions:
 
 ### Fixed
 
+- **Invite Copy link after refresh.** Settings → Members → **Copy link** now
+  copies the invite's existing link instead of quietly making a new one (which
+  broke any link already shared). If the browser blocks the clipboard, the link
+  is shown to copy by hand instead of an error.
+- **Expired invites.** Pending invites past their 14 days are marked **Expired**
+  (with the date) in Settings → Members, and **Resend** replaces **Copy link**:
+  it re-invites the same address and role with a fresh 14-day link and email
+  (subject to the invite email limits).
 - **Readable gauge scale labels.** A needle gauge's arc numbers no longer show
   raw floats such as `16.6666666667` when the tick count doesn't divide the
   range evenly. They are rounded to suit the tick spacing, or follow a new
