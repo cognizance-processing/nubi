@@ -1100,6 +1100,7 @@ async def _send_org_invite(
     """Send one invite email. Never raises; a failed send keeps the invite."""
     try:
         from app.config import get_settings  # noqa: PLC0415
+        from app.email.templates import inline_images, render_org_invite  # noqa: PLC0415
 
         # Cleaned: a CR/LF in the name would make the Subject header invalid
         # and the send fail after email_queued was already reported.
@@ -1112,6 +1113,10 @@ async def _send_org_invite(
             body=_invite_email_body(
                 link, org_name=org_name, role=role, inviter=inviter, expires_at=expires_at
             ),
+            html=render_org_invite(
+                link, org_name=org_name, role=role, inviter=inviter, expires_at=expires_at
+            ),
+            inline_images=inline_images(),
         )
     except Exception:
         logger.warning(
@@ -1122,9 +1127,10 @@ async def _send_org_invite(
 def _invite_email_body(
     link: str, *, org_name: str, role: str, inviter: str, expires_at: str | None = None
 ) -> str:
+    from app.email.templates import with_article  # noqa: PLC0415
+
     who = _email_display(inviter) or "Someone"
     org_name = _email_display(org_name) or "an organization"
-    # The real expiry, so an email sent again later doesn't promise 14 days.
     when = "within 14 days"
     if expires_at:
         from datetime import datetime, timezone  # noqa: PLC0415
@@ -1135,7 +1141,7 @@ def _invite_email_body(
         except ValueError:
             pass
     return (
-        f"{who} invited you to join {org_name} on Nubi as {role}.\n\n"
+        f"{who} invited you to join {org_name} on Nubi as {with_article(role)}.\n\n"
         f"To accept, open this link {when} and sign in (or create an "
         "account) with this email address:\n\n"
         f"{link}\n\n"

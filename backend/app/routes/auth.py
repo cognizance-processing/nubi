@@ -458,6 +458,7 @@ async def _send_password_reset(email: str) -> None:
     sent is deleted, so it does not count towards that limit.
     """
     try:
+        from app.email.templates import inline_images, render_password_reset  # noqa: PLC0415
         from app.jobs.report import NullSender, get_default_sender  # noqa: PLC0415
 
         sender = get_default_sender(purpose="password_reset")
@@ -516,6 +517,10 @@ async def _send_password_reset(email: str) -> None:
                 to=str(user["email"]),
                 subject="Reset your Nubi password",
                 body=_reset_email_body(link),
+                html=render_password_reset(
+                    link, minutes=int(_RESET_LINK_TTL.total_seconds() // 60)
+                ),
+                inline_images=inline_images(),
             )
         except Exception:
             logger.warning("password reset email failed for user %s", user_id, exc_info=True)

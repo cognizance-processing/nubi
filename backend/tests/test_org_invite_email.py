@@ -38,10 +38,15 @@ class _RecordingSender:
         self.sent: list[dict] = []
         self.fail = fail
 
-    def send(self, to, subject, body, attachment_name=None, attachment_data=None):
+    def send(
+        self, to, subject, body, attachment_name=None, attachment_data=None, *,
+        html=None, inline_images=None,
+    ):
         if self.fail:
             raise OSError("smtp down")
-        self.sent.append({"to": to, "subject": subject, "body": body})
+        self.sent.append(
+            {"to": to, "subject": subject, "body": body, "html": html, "inline_images": inline_images}
+        )
 
 
 async def _create(
@@ -101,6 +106,12 @@ async def test_invite_is_emailed_with_frontend_url_link(caplog):
     expected = f"{get_settings().FRONTEND_URL.rstrip('/')}/invite/{out.token}"
     assert expected in mail["body"]
     assert "Boss" in mail["body"]
+    assert f'href="{expected}"' in mail["html"]
+    assert "Acme" in mail["html"]
+    assert "as a member" in mail["body"]
+    from app.email.templates import LOGO_CID
+    assert f'src="cid:{LOGO_CID}"' in mail["html"]
+    assert mail["inline_images"][LOGO_CID].startswith(b"\x89PNG")
     assert "email queued" in caplog.text
 
 
