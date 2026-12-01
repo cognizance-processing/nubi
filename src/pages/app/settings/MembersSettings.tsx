@@ -9,7 +9,7 @@
  *   listInvites / createInvite / revokeInvite / getInviteLink / inviteLink
  */
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Loader2,
   Trash2,
@@ -63,6 +63,43 @@ function ManualLink({ url }) {
   )
 }
 
+/** { id, email, emailQueued, skipped } from a create-invite response. */
+function noticeFrom(created) {
+  return {
+    id: created.id,
+    email: created.email,
+    emailQueued: created.email_queued === true,
+    skipped: created.email_skipped ?? null,
+  }
+}
+
+/** What happened to the invite email (sent / cooldown / limit / off). Shared
+ *  by the top-card notice (new invite) and the row notice (Resend). */
+function InviteEmailStatus({ notice }) {
+  const who = <strong>{notice.email}</strong>
+  if (notice.emailQueued) return <>Invite email on its way to {who}. You can also copy the link.</>
+  if (notice.skipped === 'cooldown') {
+    return <>A new link was made, but {who} was emailed an invite a few minutes ago, so no email was sent. The earlier email&apos;s link no longer works: copy this link and send it yourself.</>
+  }
+  if (notice.skipped === 'limit') {
+    return <>The hourly limit for invite emails has been reached, so none was sent. Copy the link and send it to {who} yourself.</>
+  }
+  return <>Email isn&apos;t set up for invites, so none was sent. Copy the link and send it to {who} yourself.</>
+}
+
+/** A pending invite past its expires_at: its link no longer works. */
+function isExpired(inv) {
+  const t = inv?.expires_at ? new Date(inv.expires_at).getTime() : NaN
+  return Number.isFinite(t) && t <= Date.now()
+}
+
+function formatDate(iso) {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime())
+    ? ''
+    : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
 function Avatar({ name = undefined, email = undefined }) {
   const initial = (name || email || '?').trim().charAt(0).toUpperCase()
   return (
@@ -92,6 +129,15 @@ export default function MembersSettings() {
     },
     [orgId, canManage]
   )
+  // Back on this tab: reload, so invites accepted, revoked, re-sent or expired
+  // meanwhile (e.g. by another admin) show their current state. No polling.
+  useEffect(() => {
+    function onVisible() {
+      if (document.visibilityState === 'visible') refreshMembers()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [refreshMembers])
   const members = membersData?.members ?? []
   const invites = membersData?.invites ?? []
   const loadError = !loading && loadErrorObj ? (loadErrorObj?.message ?? 'Failed to load members.') : null
@@ -103,12 +149,16 @@ export default function MembersSettings() {
   const [inviteRole, setInviteRole] = useState('member')
   const [inviting, setInviting] = useState(false)
   const [copiedToken, setCopiedToken] = useState(null)
-  const [linkTokens, setLinkTokens] = useState({})
-  // { id, email, emailQueued } for the invite just created / re-sent.
+  // { id, email, emailQueued, skipped } for the invite just created / re-sent.
+  // skipped: why no email went out — 'off' | 'cooldown' | 'limit' (or null).
   const [inviteNotice, setInviteNotice] = useState(null)
   // { id, url } when the clipboard write failed and the link is shown instead.
   const [manualLink, setManualLink] = useState(null)
   const [copyingId, setCopyingId] = useState(null)
+  const [resendingId, setResendingId] = useState(null)
+  // Email status for the row just resent (shown on that row, not the top card).
+  // Cleared by another Resend or any other action that reloads the list.
+  const [rowNotice, setRowNotice] = useState(null)
   const inviteEmailRef = useRef(null)
 
   function focusInvite() {
@@ -120,14 +170,14 @@ export default function MembersSettings() {
 
   async function changeRole(m, role) {
     if (role === m.role) return
-    setErr(null); setBusyRow(m.user_id)
+    setErr(null); setBusyRow(m.user_id); setRowNotice(null)
     try { await updateMemberRole(orgId, m.user_id, role); refreshMembers() }
     catch (e) { setErr(e?.message ?? 'Failed to update role.') }
     finally { setBusyRow(null) }
   }
 
   async function handleRemove(m) {
-    setErr(null); setBusyRow(m.user_id)
+    setErr(null); setBusyRow(m.user_id); setRowNotice(null)
     try { await removeMember(orgId, m.user_id); refreshMembers() }
     catch (e) { setErr(e?.message ?? 'Failed to remove member.') }
     finally { setBusyRow(null) }
@@ -135,45 +185,58 @@ export default function MembersSettings() {
 
   async function sendInvite(e) {
     e.preventDefault()
-    setErr(null); setInviting(true); setInviteNotice(null); setManualLink(null)
+    setErr(null); setInviting(true); setInviteNotice(null); setManualLink(null); setRowNotice(null)
     try {
       const created = await createInvite(orgId, inviteEmail.trim(), inviteRole)
-      rememberLink(created)
-      setInviteNotice({ id: created.id, email: created.email, emailQueued: created.email_queued === true })
+      setInviteNotice(noticeFrom(created))
       setInviteEmail(''); refreshMembers()
     }
     catch (e2) { setErr(e2?.message ?? 'Failed to create invite.') }
     finally { setInviting(false) }
   }
 
+  // An expired invite can't be copied (its link no longer works). Resend
+  // re-invites the same address and role: a fresh link, 14 more days, and an
+  // email under the usual invite email limits. The outcome is shown on that
+  // row (the invite keeps its id), not in the top card.
+  async function handleResend(inv) {
+    setErr(null); setManualLink(null); setRowNotice(null); setResendingId(inv.id)
+    try {
+      const created = await createInvite(orgId, inv.email, inv.role)
+      setRowNotice(noticeFrom(created))
+      refreshMembers()
+    }
+    catch (e) { setErr(e?.message ?? 'Failed to resend invite.') }
+    finally { setResendingId(null) }
+  }
+
   async function handleRevoke(inv) {
     setErr(null); setBusyRow(inv.id)
-    try { await revokeInvite(orgId, inv.id); refreshMembers() }
+    try {
+      await revokeInvite(orgId, inv.id)
+      // Nothing may keep showing or copying the revoked link.
+      setInviteNotice((n) => (n?.id === inv.id ? null : n))
+      setRowNotice(null)
+      setManualLink((m) => (m?.id === inv.id ? null : m))
+      setCopiedToken((c) => (c === inv.id ? null : c))
+      refreshMembers()
+    }
     catch (e) { setErr(e?.message ?? 'Failed to revoke invite.') }
     finally { setBusyRow(null) }
   }
 
-  // The pending list never carries the secret link. Links made in this
-  // session are kept here; for any other invite (e.g. after a refresh) the
-  // current link is fetched — read-only, so a link already emailed or shared
-  // keeps working.
-  function rememberLink(created) {
-    if (created?.id && created?.token) {
-      setLinkTokens((prev) => ({ ...prev, [created.id]: created.token }))
-    }
-    return created?.token ?? null
-  }
-
+  // The pending list never carries the secret link, and none is cached here:
+  // every copy fetches the invite's CURRENT link (read-only, no rotation), so
+  // a re-invite from another tab or admin, or a revoke, can't leave a dead
+  // link behind a "Copied" tick.
   async function copyLink(inv) {
     setErr(null); setManualLink(null)
-    let token = linkTokens[inv.id]
-    if (!token) {
-      setCopyingId(inv.id)
-      try { token = rememberLink({ id: inv.id, token: (await getInviteLink(orgId, inv.id))?.token }) }
-      catch (e) { setErr(e?.message ?? 'Could not get the invite link.'); return }
-      finally { setCopyingId(null) }
-      if (!token) { setErr('Could not get the invite link.'); return }
-    }
+    let token = null
+    setCopyingId(inv.id)
+    try { token = (await getInviteLink(orgId, inv.id))?.token ?? null }
+    catch (e) { setErr(e?.message ?? 'Could not get the invite link.'); return }
+    finally { setCopyingId(null) }
+    if (!token) { setErr('Could not get the invite link.'); return }
     const url = inviteLink(token)
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable')
@@ -257,14 +320,13 @@ export default function MembersSettings() {
               role="status"
             >
               <span className="flex-1 min-w-0">
-                {inviteNotice.emailQueued
-                  ? <>Invite email on its way to <strong>{inviteNotice.email}</strong>. You can also copy the link.</>
-                  : <>Email isn&apos;t set up for invites, so none was sent. Copy the link and send it to <strong>{inviteNotice.email}</strong> yourself.</>}
+                <InviteEmailStatus notice={inviteNotice} />
               </span>
               <Button
                 variant="secondary"
                 size="xs"
                 onClick={() => copyLink(inviteNotice)}
+                disabled={copyingId === inviteNotice.id}
                 aria-label={copiedToken === inviteNotice.id ? 'Invite link copied' : `Copy invite link for ${inviteNotice.email}`}
               >
                 {copiedToken === inviteNotice.id ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
@@ -357,13 +419,38 @@ export default function MembersSettings() {
           description="Invites that have been created but not yet accepted."
         >
           <ul className="divide-y divide-border -my-2">
-            {invites.map((inv) => (
+            {invites.map((inv) => {
+              const expired = isExpired(inv)
+              return (
               <li key={inv.id} className="flex flex-wrap items-center gap-2 py-3">
                 <Avatar email={inv.email} />
                 <div className="min-w-0 flex-1">
                   <p className="text-sm text-fg truncate" title={inv.email}>{inv.email}</p>
-                  <p className="text-[11px] text-muted capitalize">role: {inv.role}</p>
+                  <p className="text-[11px] text-muted flex flex-wrap items-center gap-1.5">
+                    <span className="capitalize">role: {inv.role}</span>
+                    {expired && (
+                      <>
+                        <Tag variant="warning">Expired</Tag>
+                        <span>{formatDate(inv.expires_at)}</span>
+                      </>
+                    )}
+                  </p>
                 </div>
+                {expired ? (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => handleResend(inv)}
+                    disabled={resendingId === inv.id}
+                    title="Send a fresh link, valid for 14 more days"
+                    aria-label={`Resend invite to ${inv.email}`}
+                  >
+                    {resendingId === inv.id
+                      ? <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                      : <Mail size={13} aria-hidden="true" />}
+                    Resend
+                  </Button>
+                ) : (
                 <Button
                   variant="secondary"
                   size="xs"
@@ -376,6 +463,7 @@ export default function MembersSettings() {
                     : copiedToken === inv.id ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
                   {copiedToken === inv.id ? 'Copied' : 'Copy link'}
                 </Button>
+                )}
                 <Button
                   variant="ghost"
                   size="icon-sm"
@@ -387,8 +475,19 @@ export default function MembersSettings() {
                   {busyRow === inv.id ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Trash2 size={13} aria-hidden="true" />}
                 </Button>
                 {manualLink?.id === inv.id && inviteNotice?.id !== inv.id && <ManualLink url={manualLink.url} />}
+                {/* Always rendered (empty when idle) so screen readers announce the Resend outcome. */}
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={rowNotice?.id === inv.id
+                    ? `nubi-notice ${rowNotice.emailQueued ? 'nubi-notice-success' : 'nubi-notice-warning'} basis-full text-xs`
+                    : 'sr-only'}
+                >
+                  {rowNotice?.id === inv.id && <InviteEmailStatus notice={rowNotice} />}
+                </div>
               </li>
-            ))}
+              )
+            })}
           </ul>
         </SettingsCard>
       )}

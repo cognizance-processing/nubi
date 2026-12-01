@@ -7,6 +7,7 @@
  *   DELETE /orgs/{id}/members/{userId}
  *   GET    /orgs/{id}/invites
  *   POST   /orgs/{id}/invites                 { email, role } → invite + token + email_queued
+ *                                             + email_skipped (null | 'off' | 'cooldown' | 'limit')
  *   GET    /orgs/{id}/invites/{inviteId}/link → { token } (no rotation)
  *   DELETE /orgs/{id}/invites/{inviteId}
  *   GET    /orgs/invites/{token}              (preview)
