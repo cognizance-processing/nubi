@@ -6,7 +6,8 @@
  *   PUT    /orgs/{id}/members/{userId}        { role }
  *   DELETE /orgs/{id}/members/{userId}
  *   GET    /orgs/{id}/invites
- *   POST   /orgs/{id}/invites                 { email, role }
+ *   POST   /orgs/{id}/invites                 { email, role } → invite + token + email_queued
+ *   GET    /orgs/{id}/invites/{inviteId}/link → { token } (no rotation)
  *   DELETE /orgs/{id}/invites/{inviteId}
  *   GET    /orgs/invites/{token}              (preview)
  *   POST   /orgs/invites/{token}/accept
@@ -48,6 +49,12 @@ export async function listInvites(orgId) {
 
 export function createInvite(orgId, email, role) {
   return post(`/orgs/${orgId}/invites`, { email, role })
+}
+
+/** Current accept-link token of a pending invite ({ token }). Read-only: does
+ *  not rotate the token or send email. Owner/admin only. */
+export function getInviteLink(orgId, inviteId) {
+  return get(`/orgs/${orgId}/invites/${inviteId}/link`)
 }
 
 export function revokeInvite(orgId, inviteId) {

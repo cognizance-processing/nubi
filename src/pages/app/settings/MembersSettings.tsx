@@ -6,7 +6,7 @@
  *
  * Calls (unchanged): lib/members.js
  *   listMembers / updateMemberRole / removeMember
- *   listInvites / createInvite / revokeInvite / inviteLink
+ *   listInvites / createInvite / revokeInvite / getInviteLink / inviteLink
  */
 
 import { useRef, useState } from 'react'
@@ -29,6 +29,7 @@ import {
   listInvites,
   createInvite,
   revokeInvite,
+  getInviteLink,
   inviteLink,
 } from '../../../lib/members.js'
 import { useAsyncLoad } from '../../../hooks/useAsyncLoad.js'
@@ -41,6 +42,26 @@ import EmptyState from '../../../components/ui/EmptyState.jsx'
 import Skeleton from '../../../components/ui/Skeleton.jsx'
 
 const MANAGE_ROLES = ['owner', 'admin']
+
+/** Shown when the clipboard can't be written (e.g. not a secure origin, or the
+ *  browser refused): the link, pre-selected, to copy by hand. */
+function ManualLink({ url }) {
+  return (
+    <div className="basis-full mt-2 space-y-1">
+      <label className="block text-xs text-muted">
+        Couldn&apos;t copy automatically. Copy this link:
+        <input
+          type="text"
+          readOnly
+          autoFocus
+          value={url}
+          onFocus={(e) => e.target.select()}
+          className="nubi-input nubi-input-sm mt-1 w-full font-mono"
+        />
+      </label>
+    </div>
+  )
+}
 
 function Avatar({ name = undefined, email = undefined }) {
   const initial = (name || email || '?').trim().charAt(0).toUpperCase()
@@ -83,6 +104,11 @@ export default function MembersSettings() {
   const [inviting, setInviting] = useState(false)
   const [copiedToken, setCopiedToken] = useState(null)
   const [linkTokens, setLinkTokens] = useState({})
+  // { id, email, emailQueued } for the invite just created / re-sent.
+  const [inviteNotice, setInviteNotice] = useState(null)
+  // { id, url } when the clipboard write failed and the link is shown instead.
+  const [manualLink, setManualLink] = useState(null)
+  const [copyingId, setCopyingId] = useState(null)
   const inviteEmailRef = useRef(null)
 
   function focusInvite() {
@@ -109,10 +135,11 @@ export default function MembersSettings() {
 
   async function sendInvite(e) {
     e.preventDefault()
-    setErr(null); setInviting(true)
+    setErr(null); setInviting(true); setInviteNotice(null); setManualLink(null)
     try {
       const created = await createInvite(orgId, inviteEmail.trim(), inviteRole)
       rememberLink(created)
+      setInviteNotice({ id: created.id, email: created.email, emailQueued: created.email_queued === true })
       setInviteEmail(''); refreshMembers()
     }
     catch (e2) { setErr(e2?.message ?? 'Failed to create invite.') }
@@ -126,10 +153,10 @@ export default function MembersSettings() {
     finally { setBusyRow(null) }
   }
 
-  // The secret link is only returned when an invite is created or re-sent —
-  // the pending list never carries it. Links made in this session are kept
-  // here; for any other invite, copying issues a fresh link (which replaces
-  // the previous one).
+  // The pending list never carries the secret link. Links made in this
+  // session are kept here; for any other invite (e.g. after a refresh) the
+  // current link is fetched — read-only, so a link already emailed or shared
+  // keeps working.
   function rememberLink(created) {
     if (created?.id && created?.token) {
       setLinkTokens((prev) => ({ ...prev, [created.id]: created.token }))
@@ -138,15 +165,26 @@ export default function MembersSettings() {
   }
 
   async function copyLink(inv) {
-    setErr(null)
+    setErr(null); setManualLink(null)
+    let token = linkTokens[inv.id]
+    if (!token) {
+      setCopyingId(inv.id)
+      try { token = rememberLink({ id: inv.id, token: (await getInviteLink(orgId, inv.id))?.token }) }
+      catch (e) { setErr(e?.message ?? 'Could not get the invite link.'); return }
+      finally { setCopyingId(null) }
+      if (!token) { setErr('Could not get the invite link.'); return }
+    }
+    const url = inviteLink(token)
     try {
-      let token = linkTokens[inv.id]
-      if (!token) token = rememberLink(await createInvite(orgId, inv.email, inv.role))
-      if (!token) return
-      await navigator.clipboard.writeText(inviteLink(token))
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable')
+      await navigator.clipboard.writeText(url)
       setCopiedToken(inv.id)
       setTimeout(() => setCopiedToken(null), 2000)
-    } catch (e) { setErr(e?.message ?? 'Could not copy the invite link.') }
+    } catch {
+      // Insecure origin, or the browser refused (e.g. the click's user
+      // activation lapsed during the fetch): show the link to copy by hand.
+      setManualLink({ id: inv.id, url })
+    }
   }
 
   const selectCls = 'nubi-input nubi-select nubi-input-sm w-auto'
@@ -185,7 +223,7 @@ export default function MembersSettings() {
       {canManage && (
         <SettingsCard
           title="Invite a teammate"
-          description="An invite link is generated to share. Email is sent only if delivery is configured."
+          description="We email the invite link when email is set up for this deployment. You can always copy the link and share it yourself."
         >
           <form onSubmit={sendInvite} className="flex flex-col sm:flex-row gap-2">
             <div className="relative flex-1">
@@ -213,6 +251,28 @@ export default function MembersSettings() {
               Invite
             </PrimaryButton>
           </form>
+          {inviteNotice && (
+            <div
+              className={`nubi-notice ${inviteNotice.emailQueued ? 'nubi-notice-success' : 'nubi-notice-warning'} mt-3 flex flex-wrap items-center gap-2 text-xs`}
+              role="status"
+            >
+              <span className="flex-1 min-w-0">
+                {inviteNotice.emailQueued
+                  ? <>Invite email on its way to <strong>{inviteNotice.email}</strong>. You can also copy the link.</>
+                  : <>Email isn&apos;t set up for invites, so none was sent. Copy the link and send it to <strong>{inviteNotice.email}</strong> yourself.</>}
+              </span>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => copyLink(inviteNotice)}
+                aria-label={copiedToken === inviteNotice.id ? 'Invite link copied' : `Copy invite link for ${inviteNotice.email}`}
+              >
+                {copiedToken === inviteNotice.id ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                {copiedToken === inviteNotice.id ? 'Copied' : 'Copy link'}
+              </Button>
+              {manualLink?.id === inviteNotice.id && <ManualLink url={manualLink.url} />}
+            </div>
+          )}
         </SettingsCard>
       )}
 
@@ -298,7 +358,7 @@ export default function MembersSettings() {
         >
           <ul className="divide-y divide-border -my-2">
             {invites.map((inv) => (
-              <li key={inv.id} className="flex items-center gap-2 py-3">
+              <li key={inv.id} className="flex flex-wrap items-center gap-2 py-3">
                 <Avatar email={inv.email} />
                 <div className="min-w-0 flex-1">
                   <p className="text-sm text-fg truncate" title={inv.email}>{inv.email}</p>
@@ -308,10 +368,12 @@ export default function MembersSettings() {
                   variant="secondary"
                   size="xs"
                   onClick={() => copyLink(inv)}
-                  title={linkTokens[inv.id] ? undefined : 'Creates a fresh link; any earlier link for this invite stops working'}
+                  disabled={copyingId === inv.id}
                   aria-label={copiedToken === inv.id ? 'Invite link copied' : `Copy invite link for ${inv.email}`}
                 >
-                  {copiedToken === inv.id ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                  {copyingId === inv.id
+                    ? <Loader2 size={13} className="animate-spin" aria-hidden="true" />
+                    : copiedToken === inv.id ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
                   {copiedToken === inv.id ? 'Copied' : 'Copy link'}
                 </Button>
                 <Button
@@ -324,6 +386,7 @@ export default function MembersSettings() {
                 >
                   {busyRow === inv.id ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Trash2 size={13} aria-hidden="true" />}
                 </Button>
+                {manualLink?.id === inv.id && inviteNotice?.id !== inv.id && <ManualLink url={manualLink.url} />}
               </li>
             ))}
           </ul>
