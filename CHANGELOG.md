@@ -27,7 +27,7 @@ Conventions:
   comma-separated. Empty, the default, sends all of them as before. With
   `password_reset` alone, reset links go out but report runs, report flow steps
   and invoices send nothing.
-- **Org invite emails.** Inviting a teammate (or inviting them again) now emails
+- **Org invite emails.** Inviting a teammate (or re-inviting after expiry) now emails
   the accept link (`{FRONTEND_URL}/invite/{token}`) in the background, as email
   purpose `org_invite`. `POST /orgs/{id}/invites` returns `email_queued`: true
   when a send was queued with a real mail transport, which does not confirm
@@ -38,12 +38,25 @@ Conventions:
   every `NUBI_INVITE_EMAIL_COOLDOWN_MINUTES` (10), and per hour
   `NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR` (20) per inviter and
   `NUBI_RATELIMIT_INVITE_EMAILS_PER_ORG_HOUR` (50) per org. Over a cap the invite
-  is still created (re-invites still rotate the link) but no email is sent;
+  is still created but no email is sent;
   `POST /orgs/{id}/invites` returns `email_queued: false` with
   `email_skipped: "cooldown"` or `"limit"` (`"off"` when email is off for
   invites), and Settings → Members says to copy the link. The caps use the
   rate limiter (Redis when configured) and apply only while
   `NUBI_RATELIMIT_ENABLED` is on; keep it on in hosted environments.
+- **No duplicate invites.** `POST /orgs/{id}/invites` now returns 409
+  `already_invited` for an address that already has an unexpired pending
+  invite, instead of silently replacing its link (which broke the link already
+  sent). Use that invite's Send email again or Copy link, or revoke it first to
+  change the role. Expired pending invites are still refreshed in place (new
+  link, 14 more days), which is what **Resend** does. Settings → Members warns
+  before submitting when the address is already invited or already a member.
+- **Send an invite email again.** `POST /orgs/{id}/invites/{inviteId}/send-email`
+  (owner or admin) emails a pending, unexpired invite's current link again,
+  without changing its token or expiry, and returns `email_queued` /
+  `email_skipped` under the usual invite email limits. Settings → Members adds
+  **Send email again** next to **Copy link**. Invite emails now state the real
+  expiry date instead of "within 14 days".
 - **Invite link endpoint.** `GET /orgs/{id}/invites/{inviteId}/link` (owner or
   admin) returns a pending invite's current link token without changing it.
 - **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc

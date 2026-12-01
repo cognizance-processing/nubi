@@ -98,7 +98,7 @@ Nubi emails the invite link to that address when outbound email is set up for yo
 - **Invite email on its way** — the email was handed to the mail server. This does not confirm delivery; if it doesn't arrive, copy the link and send it yourself.
 - **Email isn't set up for invites** — no email was sent. Click **Copy link** and send it to your teammate yourself.
 
-Inviting the same address again sends a fresh link (and a new email); the earlier link stops working.
+You can't invite an address that is already a member, or that already has a pending invite which hasn't expired: the form says so and points you to the invite. Use that invite's **Send email again** or **Copy link** instead, or revoke it first if you need a different role. Once an invite has expired, inviting the address again (or **Resend**) sends a fresh link valid for 14 days.
 
 To prevent spam, invite emails are limited: one per address every 10 minutes, 20 per hour per inviter and 50 per hour per org (configurable with the `NUBI_INVITE_EMAIL_COOLDOWN_MINUTES` and `NUBI_RATELIMIT_INVITE_EMAILS_PER_*_HOUR` settings, which apply while `NUBI_RATELIMIT_ENABLED` is on). Over a limit the invite is still created and the notice tells you to copy the link and send it yourself.
 
@@ -107,6 +107,7 @@ Invites last 14 days. To accept, your teammate opens the link and signs in, or c
 Pending invites appear in a **Pending invites** card. From there you can:
 
 - **Copy link** — copies the invite's current link to your clipboard, including after a page refresh. It does not create a new link or send another email, so a link you already shared keeps working. If your browser blocks clipboard access, the link is shown so you can copy it by hand.
+- **Send email again** — for an invite that hasn't expired, when your teammate can't find the email. It sends the same link again: the link already sent keeps working and the expiry date doesn't change. It counts towards the same invite email limits; if the email is skipped (for example, the address was emailed in the last 10 minutes), the row says so and you can copy the link instead. To give the invite a different role, revoke it and invite the address again.
 - **Revoke** (trash icon) — cancels the invite immediately.
 - **Resend** — shown instead of **Copy link** when an invite has passed its 14 days. The row is marked **Expired** with the date, because its link no longer works. Resend invites the same address with the same role again: a new link valid for 14 more days, emailed under the same invite email limits as any other invite (if the email is skipped, the notice tells you to copy the new link yourself).
 
