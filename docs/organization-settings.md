@@ -93,11 +93,18 @@ The key line for daily work: **viewer is read-only; owner, admin, and member can
 2. Choose the **role** they'll receive when they accept. Only owners can offer the **owner** role.
 3. Click **Invite**.
 
-An invite link is generated for you to copy and share. Email delivery happens automatically only if it is configured for your deployment — otherwise copy the link manually.
+Nubi emails the invite link to that address when outbound email is set up for your deployment (`SMTP_HOST`, and if `EMAIL_ALLOWED_PURPOSES` is set it must list `org_invite`). A notice under the form tells you which happened:
+
+- **Invite email on its way** — the email was handed to the mail server. This does not confirm delivery; if it doesn't arrive, copy the link and send it yourself.
+- **Email isn't set up for invites** — no email was sent. Click **Copy link** and send it to your teammate yourself.
+
+Inviting the same address again sends a fresh link (and a new email); the earlier link stops working.
+
+Invites last 14 days. To accept, your teammate opens the link and signs in, or creates an account, with the invited email address. They then join the org with the invited role.
 
 Pending invites appear in a **Pending invites** card. From there you can:
 
-- **Copy link** — copies the shareable invite URL to your clipboard.
+- **Copy link** — copies the invite's current link to your clipboard, including after a page refresh. It does not create a new link or send another email, so a link you already shared keeps working. If your browser blocks clipboard access, the link is shown so you can copy it by hand.
 - **Revoke** (trash icon) — cancels the invite immediately.
 
 ### Change a member's role

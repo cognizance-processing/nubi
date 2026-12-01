@@ -202,7 +202,7 @@ Reports are delivered by email when `SMTP_HOST` is configured. The transport use
 | `SMTP_USE_TLS` | `true` | Enable STARTTLS (used when port is not 465). |
 | `SMTP_TLS_VERIFY` | `true` | Verify the server certificate on STARTTLS and implicit TLS. Set `false` only for a relay with a self-signed certificate. |
 | `SMTP_FROM` | `""` | From address. Falls back to `BILLING_EMAIL` then `COMPANY_EMAIL`. |
-| `EMAIL_ALLOWED_PURPOSES` | `""` | Kinds of email that may really be sent, comma-separated (`password_reset`, `report`, `invoice`). Empty allows all of them. |
+| `EMAIL_ALLOWED_PURPOSES` | `""` | Kinds of email that may really be sent, comma-separated (`password_reset`, `report`, `invoice`, `org_invite`). Empty allows all of them. |
 
 When `SMTP_HOST` is not set, or `EMAIL_ALLOWED_PURPOSES` is set and leaves out `report`, reports are generated and run records are written normally — emails are simply not sent. This means OSS/self-hosted deployments and development environments work without a mail server configured.
 

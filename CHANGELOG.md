@@ -23,10 +23,19 @@ Conventions:
   no password get no link. Needs `SMTP_HOST` (and `SMTP_FROM`). **Apply
   migrations 0034 and 0035 before starting the new API.**
 - **Email allow-list.** `EMAIL_ALLOWED_PURPOSES` limits which kinds of email an
-  environment really sends: `password_reset`, `report` and `invoice`,
+  environment really sends: `password_reset`, `report`, `invoice` and `org_invite`,
   comma-separated. Empty, the default, sends all of them as before. With
   `password_reset` alone, reset links go out but report runs, report flow steps
   and invoices send nothing.
+- **Org invite emails.** Inviting a teammate (or inviting them again) now emails
+  the accept link (`{FRONTEND_URL}/invite/{token}`) in the background, as email
+  purpose `org_invite`. `POST /orgs/{id}/invites` returns `email_queued`: true
+  when a send was queued with a real mail transport, which does not confirm
+  delivery. Settings → Members says whether an email went out or the link must
+  be shared by hand. **Hosted environments that set
+  `EMAIL_ALLOWED_PURPOSES=password_reset` must add `org_invite` to send invites.**
+- **Invite link endpoint.** `GET /orgs/{id}/invites/{inviteId}/link` (owner or
+  admin) returns a pending invite's current link token without changing it.
 - **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc
   gradient** toggle with **Start** / **End** colours (low→high), or a single
   **Arc color** when off, plus an **Arc ends** control (Auto / Flat / Round).
@@ -95,6 +104,10 @@ Conventions:
 
 ### Fixed
 
+- **Invite Copy link after refresh.** Settings → Members → **Copy link** now
+  copies the invite's existing link instead of quietly making a new one (which
+  broke any link already shared). If the browser blocks the clipboard, the link
+  is shown to copy by hand instead of an error.
 - **Readable gauge scale labels.** A needle gauge's arc numbers no longer show
   raw floats such as `16.6666666667` when the tick count doesn't divide the
   range evenly. They are rounded to suit the tick spacing, or follow a new
