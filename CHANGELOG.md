@@ -66,8 +66,17 @@ Conventions:
   now read "as an admin" / "as a member". Nubi Cloud invoice emails (amount due
   and paid receipt) use the same card: a summary of the totals, a note that
   the PDF is attached and a **View billing** button to `{FRONTEND_URL}/billing`.
-  The PDF attachment, subjects and plain-text body are unchanged. Reports and
-  alerts are unchanged (plain text).
+  The PDF attachment, subjects and plain-text body are unchanged. Scheduled
+  report jobs and `report_send` flow steps use the same card too: a "Your
+  report is ready" heading, the job's body text (escaped, line breaks kept), a
+  note naming the `report.csv` / `report.pdf` attachment and an **Open
+  dashboard** button to `{FRONTEND_URL}/d/{board_id}`. Their subject,
+  attachment and any job-set body are unchanged; a report with no body now
+  says `Here is your scheduled Nubi report for "<board name>".` in both the
+  plain-text and HTML parts instead of sending a blank plain-text part. If the
+  HTML cannot be built,
+  invoice and report emails still go out as plain text with the attachment.
+  Alerts are unchanged (plain text).
 - **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc
   gradient** toggle with **Start** / **End** colours (low→high), or a single
   **Arc color** when off, plus an **Arc ends** control (Auto / Flat / Round).

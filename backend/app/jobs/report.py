@@ -59,6 +59,9 @@ import ssl
 from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
+
+from app.email.templates import inline_images, render_report_email
 
 logger = logging.getLogger(__name__)
 
@@ -589,6 +592,30 @@ def send_report(
     body: str = target.get("body", "")
     fmt: str = target.get("format", "csv")
     attachment_name = f"report.{fmt}"
+    if not body.strip():
+        # No job body: one short line so the plain part is never blank and
+        # both parts say the same thing.
+        body = default_report_body(target.get("board_name"))
+
+    # The HTML part is a nicety: if it cannot be built, still send the plain
+    # text + attachment rather than dropping the report email.
+    html: str | None = None
+    images: dict[str, bytes] | None = None
+    if recipients:
+        try:
+            html = render_report_email(
+                subject=subject,
+                body_plain=body,
+                fmt=fmt,
+                dashboard_url=_dashboard_url(target.get("board_id")),
+            )
+            images = inline_images()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Report email HTML render failed, sending plain text board=%s recipients=%d: %s",
+                target.get("board_id"), len(recipients), exc,
+            )
+            html = images = None
 
     for recipient in recipients:
         sender.send(
@@ -597,9 +624,30 @@ def send_report(
             body=body,
             attachment_name=attachment_name,
             attachment_data=rendered,
+            html=html,
+            inline_images=images,
         )
 
     return len(recipients)
+
+
+def default_report_body(board_name: Any = None) -> str:
+    """Plain body used when a report job/flow step sets no ``body``."""
+    name = str(board_name or "").strip()
+    return f'Here is your scheduled Nubi report for "{name}".' if name else "Here is your scheduled Nubi report."
+
+
+def _dashboard_url(board_id: Any) -> str | None:
+    """``FRONTEND_URL/d/<board_id>``, or ``None`` without a board id or base URL."""
+    if not board_id:
+        return None
+    try:
+        from app.config import get_settings  # noqa: PLC0415
+
+        base = str(getattr(get_settings(), "FRONTEND_URL", "") or "").strip().rstrip("/")
+    except Exception:  # noqa: BLE001
+        return None
+    return f"{base}/d/{quote(str(board_id), safe='')}" if base else None
 
 
 # ---------------------------------------------------------------------------
