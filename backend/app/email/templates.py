@@ -127,6 +127,71 @@ def render_password_reset(link: str, *, minutes: int) -> str:
     )
 
 
+def _summary_table(rows: list[tuple[str, str]], *, total: tuple[str, str]) -> str:
+    """Two-column label/value table; *total* is the bold last row."""
+
+    def row(label: str, value: str, *, strong: bool = False) -> str:
+        weight = "font-weight:700;" if strong else ""
+        top = f"border-top:1px solid {_RULE};" if strong else ""
+        cell = f"padding:6px 0;font-family:{_FONT};font-size:14px;{weight}{top}"
+        return (
+            f'<tr><td style="{cell}color:{_MUTED if not strong else _INK};">{escape(label)}</td>'
+            f'<td align="right" style="{cell}color:{_INK};white-space:nowrap;">{escape(value)}</td></tr>'
+        )
+
+    body = "".join(row(label, value) for label, value in rows) + row(*total, strong=True)
+    return (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        f'style="margin:0 0 24px;">{body}</table>'
+    )
+
+
+def render_invoice(
+    *,
+    paid: bool,
+    subject: str,
+    greeting_name: str,
+    biz_name: str,
+    invoice_number: str,
+    period: str,
+    opener: str,
+    rows: list[tuple[str, str]],
+    total: str,
+    contact_email: str,
+    wallet_note: str | None = None,
+    billing_url: str | None = None,
+) -> str:
+    """HTML part of the invoice (amount due) or receipt (paid) email.
+
+    Every argument is already formatted for display (EE builds them from the
+    invoice, so core never imports ``app.ee``); they are HTML-escaped here.
+    *rows* are the summary lines above the total, as ``(label, value)``.
+    """
+    heading = "Payment received" if paid else f"Your {biz_name} invoice"
+    kind = "Receipt" if paid else "Invoice"
+    greeting = f"Hi {greeting_name}," if greeting_name else "Hi,"
+    contact = escape(contact_email)
+    body = (
+        f'<h1 style="margin:0 0 16px;font-size:22px;line-height:1.3;color:{_INK};">{escape(heading)}</h1>'
+        + _p(escape(greeting))
+        + _p(escape(opener))
+        + _summary_table(rows, total=("Total", total))
+        + _p("Your itemised invoice is attached as a PDF.")
+        + (_p(escape(wallet_note), muted=True) if wallet_note else "")
+        + (_button(billing_url, "View billing") if billing_url else "")
+        + _p(
+            "Questions? Just reply to this email or contact "
+            f'<a href="mailto:{escape(contact_email, quote=True)}" style="color:{_ACCENT};">{contact}</a>.',
+            muted=True,
+        )
+    )
+    return _layout(
+        title=subject,
+        preheader=f"{kind} {invoice_number} for {period}. PDF attached.",
+        body_html=body,
+    )
+
+
 def invite_when_clause(expires_at: str | None) -> str:
     """``"before March 3, 2027 (UTC)"`` from *expires_at*, else ``"within 14 days"``.
 
