@@ -27,8 +27,8 @@ on top. Alongside email, Nubi ships an in-app **notifications feed** and
 
 ## Alert emails
 
-Flow, task and job failures (`notify_alert`) email `ALERT_EMAIL_RECIPIENT` and
-the org's email integration. Each alert is multipart: a branded HTML card
+Flow-run alerts (flows with alerts turned on, see `FLOW_ALERTS_DEFAULT_ON`)
+email `ALERT_EMAIL_RECIPIENT` and the org's email integration. Each alert is multipart: a branded HTML card
 (heading such as "Flow run failed", name, status, run ID, org, the error and an
 **Open flows** button to `{FRONTEND_URL}/flows`) plus a plain-text version of
 the same fields for clients that do not show HTML, attached as `alert.txt` (or
