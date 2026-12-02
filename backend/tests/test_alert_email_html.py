@@ -274,3 +274,194 @@ def test_smtp_alert_is_mixed_alternative_related_plus_attachment():
     assert logo.get_content_disposition() == "inline"
     assert attachment.get_filename() == "alert.txt"
     assert attachment.get_content_disposition() == "attachment"
+
+
+# ── subject: event fields are collapsed to one header line ─────────────────
+
+
+def _smtp_capture(send) -> Any:
+    captured: dict[str, Any] = {}
+
+    class _FakeSMTP:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def starttls(self, **kw):
+            pass
+
+        def login(self, *a):
+            pass
+
+        def send_message(self, msg):
+            captured["msg"] = msg
+
+    sender = SmtpEmailSender(host="localhost", port=1025, use_tls=False, from_addr="no-reply@example.com")
+    with patch("app.jobs.report.smtplib.SMTP", _FakeSMTP):
+        send(EmailChannel(sender, recipient="ops@example.com"))
+    return captured.get("msg")
+
+
+@pytest.mark.parametrize("field", ["name", "kind", "status"])
+def test_newline_in_event_field_still_delivers_one_line_subject(field):
+    event = _event(**{field: {"name": "My\r\nFlow\n", "kind": "flow\nrun", "status": "timed\r\nout"}[field]})
+    msg = _smtp_capture(lambda ch: notify_alert(event, channels=[ch]))
+    assert msg is not None, "alert was dropped"
+    subject = str(msg["Subject"])
+    assert "\n" not in subject and "\r" not in subject
+    assert subject.startswith("[Nubi Alert] ")
+
+
+def test_newline_in_name_subject_text():
+    sent = _send(_event(name="My\nFlow"))
+    assert sent["subject"] == "[Nubi Alert] Flow run failed: My Flow"
+
+
+# ── chat.notify.notify_flow_run: the real flow-failure path ────────────────
+
+
+def _flow_run_event(**over: Any) -> dict[str, Any]:
+    e = {
+        "kind": "flow_run",
+        "name": "My Flow",
+        "state": "failed",
+        "flow_run_id": "fr-1",
+        "org_id": "org-1",
+        "duration_s": 12,
+        "failed_task": "load",
+        "error": "connection refused",
+        "link": "http://localhost:3000/flows/f/runs/fr-1",
+    }
+    e.update(over)
+    return e
+
+
+def test_notify_flow_run_sends_alert_email_with_mapped_fields():
+    from app.chat.notify import notify_flow_run
+
+    sender = NullSender()
+    assert notify_flow_run(_flow_run_event(), channels=[EmailChannel(sender, recipient="ops@example.com")]) == 1
+    sent = sender.sent[0]
+    mapped = {"kind": "flow_run", "status": "failed", "name": "My Flow", "id": "fr-1",
+              "org_id": "org-1", "error": "connection refused"}
+    assert sent["subject"] == "[Nubi Alert] Flow run failed: My Flow"
+    assert sent["body"] == format_alert_email_plain(mapped, cta_url=_CTA)
+    assert sent["attachment_name"] == "alert.txt"
+    assert sent["inline_images"] == inline_images()
+    assert "Flow run failed</h1>" in sent["html"] and "fr-1" in sent["html"]
+
+
+def test_notify_flow_run_watch_event_keeps_plain_send():
+    from app.chat.notify import format_flow_alert, notify_flow_run
+
+    sender = NullSender()
+    event = {"kind": "watch", "name": "Revenue", "state": "breached", "error": "too high"}
+    assert notify_flow_run(event, channels=[EmailChannel(sender, recipient="ops@example.com")]) == 1
+    sent = sender.sent[0]
+    assert sent["body"] == format_flow_alert(event)
+    assert sent["html"] is None
+
+
+def test_notify_flow_run_plain_only_channel_uses_send():
+    from app.chat.notify import format_flow_alert, notify_flow_run
+
+    class PlainOnly:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, text, image_png=None):
+            self.sent.append(text)
+
+    ch = PlainOnly()
+    assert notify_flow_run(_flow_run_event(), channels=[ch]) == 1
+    assert ch.sent == [format_flow_alert(_flow_run_event())]
+
+
+def test_notify_flow_run_resolves_recipient_and_org_with_alert_sender():
+    from app.chat import notify
+
+    smtp = NullSender()  # stands in for the SMTP sender get_default_sender returns
+    settings = SimpleNamespace(ALERT_EMAIL_RECIPIENT="ops@example.com", FRONTEND_URL="")
+    with patch("app.config.get_settings", return_value=settings), patch(
+        "app.jobs.report.get_default_sender", return_value=smtp
+    ) as gds, patch.object(notify, "_org_integration_channels", return_value=[]) as org:
+        assert notify.notify_flow_run(_flow_run_event(), config={"on": ["failed"]}) == 1
+    gds.assert_called_once_with(purpose="alert")
+    org.assert_called_once_with("org-1", smtp)
+    assert smtp.sent[0]["to"] == "ops@example.com"
+    assert smtp.sent[0]["html"]
+
+
+def test_notify_flow_run_nothing_configured_is_noop():
+    from app.chat import notify
+
+    settings = SimpleNamespace(ALERT_EMAIL_RECIPIENT="")
+    with patch("app.config.get_settings", return_value=settings), patch(
+        "app.jobs.report.get_default_sender", return_value=NullSender()
+    ), patch.object(notify, "_org_integration_channels", return_value=[]):
+        assert notify.notify_flow_run(_flow_run_event(org_id=None), config={"on": ["failed"]}) == 0
+
+
+# ── duplicate recipients (ALERT_EMAIL_RECIPIENT + org integration) ─────────
+
+
+def test_dedupe_email_channels_keeps_first_per_recipient():
+    from app.notify.channels import NullChannel, dedupe_email_channels
+
+    s = NullSender()
+    a = EmailChannel(s, recipient="Ops@Example.com")
+    b = EmailChannel(s, recipient=" ops@example.com ")
+    c = EmailChannel(s, recipient="other@example.com")
+    other = NullChannel()
+    assert dedupe_email_channels([a, other, b, c]) == [a, other, c]
+
+
+def test_notify_alert_same_address_app_and_org_sends_once():
+    from app.notify.alerts import _get_configured_channels
+
+    smtp = NullSender()
+    org_ch = EmailChannel(smtp, recipient="OPS@example.com")
+    settings = SimpleNamespace(ALERT_EMAIL_RECIPIENT="ops@example.com")
+    with patch("app.config.get_settings", return_value=settings), patch(
+        "app.jobs.report.get_default_sender", return_value=smtp
+    ), patch("app.notify.alerts._org_integration_channels", return_value=[org_ch]):
+        channels = _get_configured_channels("org-1")
+        notify_alert(_event(org_id="org-1"), channels=channels)
+    assert len(channels) == 1
+    assert len(smtp.sent) == 1
+
+
+def test_notify_flow_run_same_address_app_and_org_sends_once():
+    from app.chat import notify
+
+    smtp = NullSender()
+    org_ch = EmailChannel(smtp, recipient="ops@example.com")
+    org_other = EmailChannel(smtp, recipient="team@example.com")
+    settings = SimpleNamespace(ALERT_EMAIL_RECIPIENT="ops@example.com", FRONTEND_URL="")
+    with patch("app.config.get_settings", return_value=settings), patch(
+        "app.jobs.report.get_default_sender", return_value=smtp
+    ), patch.object(notify, "_org_integration_channels", return_value=[org_ch, org_other]):
+        assert notify.notify_flow_run(_flow_run_event(), config={"on": ["failed"]}) == 2
+    assert sorted(m["to"] for m in smtp.sent) == ["ops@example.com", "team@example.com"]
+
+
+# ── non-string event fields (e.g. numeric ids) still render HTML ───────────
+
+
+def test_render_alert_email_non_string_name():
+    html = render_alert_email(kind="flow_run", status="failed", name=42, run_id=7, org_id=9)
+    assert "Flow run failed</h1>" in html
+    assert "<title>Flow run failed: 42</title>" in html
+    assert ">42</td>" in html and ">7</td>" in html and ">9</td>" in html
+
+
+def test_send_alert_non_string_name_keeps_html():
+    sent = _send(_event(name=42, id=7))
+    assert sent["html"] and ">42</td>" in sent["html"]
+    assert sent["subject"] == "[Nubi Alert] Flow run failed: 42"
+    assert sent["body"].splitlines()[0] == "Flow run failed: 42"
