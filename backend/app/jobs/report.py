@@ -248,7 +248,7 @@ class SmtpEmailSender:
 
 #: What each outbound email is for. Every ``get_default_sender`` call names one,
 #: and ``EMAIL_ALLOWED_PURPOSES`` can limit an environment to some of them.
-EMAIL_PURPOSES: frozenset[str] = frozenset({"password_reset", "report", "invoice", "org_invite"})
+EMAIL_PURPOSES: frozenset[str] = frozenset({"password_reset", "report", "invoice", "org_invite", "alert"})
 
 
 def allowed_email_purposes(settings: Any) -> frozenset[str] | None:

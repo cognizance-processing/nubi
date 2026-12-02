@@ -270,7 +270,8 @@ class Settings(BaseSettings):
 
     # ── Email alert channel ──────────────────────────────────────────────────
     # Optional.  Set ALERT_EMAIL_RECIPIENT to receive alert emails.
-    # Uses the NullSender (no real delivery) unless an SMTP/SES sender is wired.
+    # Sent through the outbound SMTP settings below (purpose "alert"); with no
+    # SMTP_HOST it falls back to the NullSender (no real delivery).
     ALERT_EMAIL_RECIPIENT: str = ""     # Address to send alert emails to
 
     # ── Outbound SMTP (invoices, report emails, password resets) ─────────────
@@ -285,7 +286,7 @@ class Settings(BaseSettings):
     SMTP_TLS_VERIFY: bool = True        # verify the server certificate; false only for a self-signed relay
     SMTP_FROM: str = ""                 # From address; defaults to BILLING_EMAIL when empty
     # Which kinds of email may really be sent, comma-separated: password_reset,
-    # report, invoice. Empty (the default) sends all of them; anything not
+    # report, invoice, org_invite, alert. Empty (the default) sends all of them; anything not
     # listed gets the NullSender. "password_reset" sends reset links only.
     EMAIL_ALLOWED_PURPOSES: str = ""
 
