@@ -16,6 +16,7 @@ from __future__ import annotations
 from functools import lru_cache
 from html import escape
 from pathlib import Path
+from typing import Any
 
 #: Content-ID of the header logo (RFC 2392 ``id-left@id-right`` form).
 LOGO_CID = "nubi-logo@nubi.email"
@@ -246,7 +247,7 @@ def alert_headline(kind: str | None, status: str | None) -> str:
     return f"{what} {word}"
 
 
-def format_alert_email_plain(event: dict, *, cta_url: str | None = None) -> str:
+def format_alert_email_plain(event: dict[str, Any], *, cta_url: str | None = None) -> str:
     """Plain-text part (and ``alert.txt``) of an alert email.
 
     Built from the same structured *event* fields as the subject and
@@ -255,7 +256,7 @@ def format_alert_email_plain(event: dict, *, cta_url: str | None = None) -> str:
     """
     status = event.get("status")
     run_id = event.get("id")
-    label = event.get("name") or run_id or "unknown"
+    label = str(event.get("name") or run_id or "unknown")
     lines = [
         f"{alert_headline(event.get('kind'), status)}: {label}",
         "",
@@ -291,7 +292,8 @@ def render_alert_email(
     adds an "Open flows" button.
     """
     headline = alert_headline(kind, status)
-    rows = [("Name", name or run_id or "unknown"), ("Status", str(status or "unknown"))]
+    label = str(name or run_id or "unknown")
+    rows = [("Name", label), ("Status", str(status or "unknown"))]
     if run_id:
         rows.append(("Run ID", str(run_id)))
     if org_id:
@@ -313,7 +315,6 @@ def render_alert_email(
         + (_p("<strong>Error</strong><br>" + "<br>".join(escape(line) for line in err.splitlines())) if err.strip() else "")
         + (_button(cta_url, "Open flows") if cta_url else "")
     )
-    label = name or run_id or "unknown"
     return _layout(
         title=f"{headline}: {label}",
         preheader=f"{headline}: {label}",

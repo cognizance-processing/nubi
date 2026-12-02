@@ -31,6 +31,7 @@ __all__ = [
     "EmailChannel",
     "get_channel",
     "ChannelError",
+    "dedupe_email_channels",
 ]
 
 
@@ -171,8 +172,11 @@ class EmailChannel:
             render_alert_email,
         )
 
-        label = str(event.get("name") or event.get("id") or "unknown")
-        subject = f"{self.subject_prefix} {alert_headline(event.get('kind'), event.get('status'))}: {label}"[:160]
+        # Header values cannot hold CR/LF (SMTP would raise and drop the alert),
+        # so collapse all whitespace in the event-derived parts to single spaces.
+        label = _one_line(event.get("name") or event.get("id") or "unknown")
+        headline = _one_line(alert_headline(event.get("kind"), event.get("status")))
+        subject = f"{self.subject_prefix} {headline}: {label}"[:160]
         cta_url = _flows_url()
         try:
             text = format_alert_email_plain(event, cta_url=cta_url)
@@ -215,6 +219,32 @@ class EmailChannel:
             html=html,
             inline_images=images,
         )
+
+
+def dedupe_email_channels(channels: list[Any]) -> list[Any]:
+    """Drop ``EmailChannel``s whose recipient an earlier one already covers.
+
+    ``ALERT_EMAIL_RECIPIENT`` and an org's email integration can name the same
+    address; without this, one alert sends that inbox two identical emails.
+    Recipients compare trimmed and case-insensitively; the first channel wins
+    (order is kept). Other channel types pass through untouched.
+    """
+    seen: set[str] = set()
+    out: list[Any] = []
+    for ch in channels:
+        if isinstance(ch, EmailChannel):
+            key = (ch.recipient or "").strip().casefold()
+            if key in seen:
+                logger.debug("alert channels: duplicate email recipient skipped")
+                continue
+            seen.add(key)
+        out.append(ch)
+    return out
+
+
+def _one_line(value: Any) -> str:
+    """*value* as one line: runs of whitespace (incl. CR/LF) become one space."""
+    return " ".join(str(value).split())
 
 
 def _flows_url() -> str | None:

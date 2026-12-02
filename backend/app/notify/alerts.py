@@ -159,7 +159,11 @@ def _get_configured_channels(org_id: str | None = None) -> list[Any]:
     incomplete.  Always returns at least a NullChannel so that alert
     delivery is safe in unconfigured environments.
     """
-    from app.notify.channels import get_channel, NullChannel  # local to avoid circular
+    from app.notify.channels import (  # local to avoid circular
+        NullChannel,
+        dedupe_email_channels,
+        get_channel,
+    )
 
     channels: list[Any] = []
     sender: Any = None
@@ -184,6 +188,9 @@ def _get_configured_channels(org_id: str | None = None) -> list[Any]:
     # ── Per-org connected integrations (additive) ──────────────────────────
     if org_id:
         channels.extend(_org_integration_channels(str(org_id), sender))
+
+    # App recipient + org integration can be the same inbox: send once.
+    channels = dedupe_email_channels(channels)
 
     if not channels:
         channels.append(NullChannel())
