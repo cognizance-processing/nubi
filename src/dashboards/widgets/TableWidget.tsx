@@ -11,6 +11,9 @@
  *   - param binding        → runArrowQueryById + useResolvedParams
  *   - props.columns        → column selection / ordering
  *   - props.limit          → row cap
+ *   - props.pushLimit      → false runs the query uncapped (see tableRowCap.ts),
+ *                            so rows that tie on its ORDER BY keep the order the
+ *                            query gives without a LIMIT
  *   - widget.columnFormats → value formatting via formatValue()
  *   - widget.columnLabels  → header text; falls back to a humanised column name
  *   - widget.formattingRules → conditional cell/row styling via evalRules()
@@ -75,6 +78,7 @@ import { arrowTypeToColumnType, dateCellText, isArrowDateType } from '../../comp
 import { resolveTextColors } from '../textColors.js'
 import Skeleton from '../../components/ui/Skeleton.jsx'
 import WidgetError from '../../components/app/WidgetError.jsx'
+import { tableRowCap } from './tableRowCap.js'
 
 // ---------------------------------------------------------------------------
 // DetailPanel — lazy child grid rendered when a row is expanded
@@ -330,6 +334,7 @@ export default function TableWidget({ widget, providerTable = null }) {
   } = widget
 
   const limit = wProps.limit ?? 50
+  const rowCap = tableRowCap(wProps, limit)
   const columnsRaw = wProps.columns ?? ''
   const columns = Array.isArray(columnsRaw)
     ? columnsRaw
@@ -449,8 +454,9 @@ export default function TableWidget({ widget, providerTable = null }) {
             ...cacheOpts,
             namedParams: hasParams ? resolvedParams : undefined,
             filters: hasFilters ? resolvedFilters : undefined,
-            // Fetch only what the table can show, plus one row to detect more.
-            limit: limit + 1,
+            // Fetch only what the table can show, plus one row to detect more
+            // (none with props.pushLimit false: the query runs uncapped).
+            limit: rowCap,
           })
         if (cancelled) return
         // Failed query → real reason, no grid. Never substitute rows.
@@ -470,7 +476,7 @@ export default function TableWidget({ widget, providerTable = null }) {
     fetchData()
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query_id, JSON.stringify(metric), limit, columnsRaw, JSON.stringify(resolvedParams), JSON.stringify(resolvedFilters), refreshEpoch, providerTable, retryEpoch])
+  }, [query_id, JSON.stringify(metric), limit, rowCap, columnsRaw, JSON.stringify(resolvedParams), JSON.stringify(resolvedFilters), refreshEpoch, providerTable, retryEpoch])
 
   // ── Column descriptors with columnFormats applied via renderCell ──────────
   const gridColumns = useMemo(() => {
