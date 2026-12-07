@@ -423,7 +423,7 @@
   .nubi-input::placeholder { color: var(--text-subtle); opacity: 1; }
   .nubi-input:hover:not(:disabled):not(:focus) { border-color: var(--text-muted); }
   .nubi-input:focus { border-color: var(--ring); }
-  .nubi-input:disabled { background: var(--surface-2); color: var(--text-subtle); cursor: not-allowed; }
+  .nubi-input:disabled { background-color: var(--surface-2); color: var(--text-subtle); cursor: not-allowed; }
   .nubi-input[readonly] { background: var(--surface-2); }
   .nubi-input-xs { height: 28px; padding: 0 8px; font-size: 13px; }
   .nubi-input-sm { height: 32px; padding: 0 10px; font-size: 13px; }
