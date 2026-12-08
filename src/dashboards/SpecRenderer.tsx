@@ -32,6 +32,8 @@
 
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import GridCanvas from './grid/GridCanvas.jsx'
+import { fitRows, reflowLayout, type FitReport } from './grid/reflow.js'
+import { WidgetFitContext } from './WidgetFitContext.js'
 import LazyMount from './LazyMount.jsx'
 import { shouldLazyMount } from './lazyWidgets.js'
 import TabBar from './TabBar.jsx'
@@ -597,6 +599,28 @@ function SpecRendererBody({
     ? { x: spec.layout.container_padding[0] ?? 0, y: spec.layout.container_padding[1] ?? 0 }
     : { x: spec.layout?.padding_x ?? 0, y: spec.layout?.padding_y ?? 0 }
 
+  // Tables with props.autoHeight report the height their rows need; the grid
+  // gives them that many rows and moves what is below (see grid/reflow.ts). A
+  // report with grow false never makes a box taller than its saved height.
+  const [fitPx, setFitPx] = useState<Record<string, FitReport>>({})
+  const reportFit = useCallback((id: string, px: number | null, grow = true) => {
+    setFitPx((prev) => {
+      if (px == null) {
+        if (!(id in prev)) return prev
+        const next = { ...prev }
+        delete next[id]
+        return next
+      }
+      const cur = prev[id]
+      return cur && cur.px === px && cur.grow === grow ? prev : { ...prev, [id]: { px, grow } }
+    })
+  }, [])
+  const gridLayout = useMemo(() => {
+    const visible = activeLayout.filter(item => visibleWidgetsById.has(item.i))
+    const saved = new Map<string, number>(visible.map((item) => [item.i, item.h]))
+    return reflowLayout(visible, fitRows(fitPx, saved, rowHeight, gap))
+  }, [activeLayout, visibleWidgetsById, fitPx, rowHeight, gap])
+
   const bgStyle = useMemo(
     () => backgroundToCss(spec.background, adaptCtx),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -699,6 +723,7 @@ function SpecRendererBody({
     return (
       <ColorModeScope
         mode={cardMode && cardMode !== theme ? cardMode : null}
+        data-widget-card=""
         className={[
           'w-full h-full rounded-xl transition-shadow duration-200',
           isFilter ? 'overflow-visible' : 'overflow-hidden',
@@ -857,18 +882,20 @@ function SpecRendererBody({
           />
         </div>
       ) : (
-        <GridCanvas
-          layout={activeLayout.filter(item => visibleWidgetsById.has(item.i))}
-          cols={activeCols}
-          rowHeight={rowHeight}
-          gap={gap}
-          padding={padding}
-          width={width}
-          draggable={false}
-          resizable={false}
-          compaction={compactionMode}
-          renderItem={renderItem}
-        />
+        <WidgetFitContext.Provider value={reportFit}>
+          <GridCanvas
+            layout={gridLayout}
+            cols={activeCols}
+            rowHeight={rowHeight}
+            gap={gap}
+            padding={padding}
+            width={width}
+            draggable={false}
+            resizable={false}
+            compaction={compactionMode}
+            renderItem={renderItem}
+          />
+        </WidgetFitContext.Provider>
       )}
     </ColorModeScope>
     <SlideOver

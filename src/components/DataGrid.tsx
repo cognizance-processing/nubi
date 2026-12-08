@@ -58,6 +58,8 @@ import {
   flexRender,
 } from '@tanstack/react-table'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { createPortal } from 'react-dom'
+import { fixedPanelStyle, placeDropdown, useAnchorTracking, type DropdownPlacement } from './ui/useFixedAnchor.js'
 import Tag from './ui/Tag.jsx'
 import Button from './ui/Button.jsx'
 import EmptyState from './ui/EmptyState.jsx'
@@ -222,9 +224,24 @@ function CacheBadge({ cacheStatus }) {
   return <Tag variant="success" dot title="Served from cache"><Zap size={10} aria-hidden="true" /> {cacheStatus}</Tag>
 }
 
-/** Toolbar dropdown panel (columns / pin / group config). */
+/**
+ * Toolbar dropdown panel (columns / pin / group config). It opens under the
+ * button it is rendered next to (its parent wraps that button) and is portaled
+ * with position: fixed (ui/useFixedAnchor), so a short box (e.g. a table that
+ * fits its rows) can't cut it off. It keeps the card's light/dark scope.
+ */
 function Popover({ open, onClose, children, align = 'right' }) {
-  const ref = useRef(null)
+  const ref = useRef<HTMLDivElement | null>(null)
+  const markRef = useRef<HTMLSpanElement | null>(null)
+  const [pos, setPos] = useState<DropdownPlacement | null>(null)
+  const [scope, setScope] = useState<string | undefined>(undefined)
+  useAnchorTracking(open, () => {
+    const anchor = markRef.current?.parentElement
+    if (!anchor || !ref.current) return
+    const scoped = anchor.closest('.dark, .nubi-light')
+    setScope(scoped ? (scoped.classList.contains('dark') ? 'dark' : 'nubi-light') : undefined)
+    setPos(placeDropdown(anchor.getBoundingClientRect(), ref.current, { align: align === 'left' ? 'left' : 'right', maxHeight: 320 }))
+  })
   useEffect(() => {
     if (!open) return
     const onDoc = (e) => {
@@ -235,15 +252,19 @@ function Popover({ open, onClose, children, align = 'right' }) {
   }, [open, onClose])
   if (!open) return null
   return (
-    <div
-      ref={ref}
-      className={[
-        'nubi-dropdown top-full mt-1 z-50 min-w-[200px] max-h-80 overflow-auto p-1.5',
-        align === 'right' ? 'right-0' : 'left-0',
-      ].join(' ')}
-    >
-      {children}
-    </div>
+    <>
+      <span ref={markRef} hidden />
+      {createPortal(
+        <div
+          ref={ref}
+          className={['nubi-dropdown min-w-[200px] p-1.5', scope].filter(Boolean).join(' ')}
+          style={fixedPanelStyle(pos)}
+        >
+          {children}
+        </div>,
+        document.body,
+      )}
+    </>
   )
 }
 
@@ -831,7 +852,7 @@ export default function DataGrid({
       )}
 
       {/* ── Grid body ────────────────────────────────────────────────────── */}
-      <div ref={scrollRef} className="flex-1 overflow-auto relative">
+      <div ref={scrollRef} data-table-scroll="" className="flex-1 overflow-auto relative">
         {loading ? (
           <GridSkeleton cols={Math.min(columnDescriptors.length || 5, 7)} />
         ) : columnDescriptors.length === 0 ? (

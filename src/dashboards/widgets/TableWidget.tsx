@@ -61,7 +61,7 @@
  * (set by the SpecRenderer) shows through.
  */
 
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useContext, useRef } from 'react'
 import { runArrowQueryById } from '../../lib/wasmRuntime.js'
 import { runMetricQuery } from '../../lib/metricRuntime.js'
 import { evalRules, formatValue, resolveBarMax, resolveLinkHref, DELTA_COLORS } from './conditionalFormat.js'
@@ -75,6 +75,7 @@ import { arrowTypeToColumnType, dateCellText, isArrowDateType } from '../../comp
 import { resolveTextColors } from '../textColors.js'
 import Skeleton from '../../components/ui/Skeleton.jsx'
 import WidgetError from '../../components/app/WidgetError.jsx'
+import { WidgetFitContext } from '../WidgetFitContext.js'
 
 // ---------------------------------------------------------------------------
 // DetailPanel — lazy child grid rendered when a row is expanded
@@ -418,6 +419,47 @@ export default function TableWidget({ widget, providerTable = null }) {
   // Bumped by the error state's Retry button to re-run the fetch effect.
   const [retryEpoch, setRetryEpoch] = useState(0)
 
+  // props.autoHeight: on a board grid, the card takes the height of the rows
+  // shown instead of the saved height (see grid/reflow.ts). Reported once rows
+  // are in, so the board does not jump while the table loads.
+  //  * With pages, the table is as tall as its rows and the card grows to show
+  //    the whole page.
+  //  * Without pages (every row, in a scrolling area), the card only shrinks to
+  //    the rows and is never taller than its saved height (grow false); past
+  //    that the rows scroll as before.
+  // A table that does not fit reports null, so a stepper moving to it from a
+  // fitted step gives the tile back its saved height (a no-op anywhere else).
+  const reportFit = useContext(WidgetFitContext)
+  const autoHeight = wProps.autoHeight === true && reportFit != null && !isExpandable
+  const fitGrows = paginate
+  const fitRef = useRef<HTMLDivElement | null>(null)
+  const settled = !loading && data != null
+  useLayoutEffect(() => {
+    if (!reportFit) return
+    if (!autoHeight) { reportFit(widget.id, null); return }
+    const el = fitRef.current
+    if (!settled || !el) return
+    // without pages: the rows area keeps filling the card, so the height needed
+    // is the card less that area plus the rows in it
+    const scroller = fitGrows ? null : el.querySelector<HTMLElement>('[data-table-scroll]')
+    const content = scroller?.querySelector<HTMLElement>(':scope > table') ?? null
+    const measure = () => {
+      const card = el.closest('[data-widget-card]')
+      let chrome = 0
+      if (card) {
+        const cs = getComputedStyle(card)
+        for (const v of [cs.borderTopWidth, cs.borderBottomWidth, cs.paddingTop, cs.paddingBottom]) chrome += parseFloat(v) || 0
+      }
+      const need = scroller && content ? el.offsetHeight - scroller.clientHeight + content.offsetHeight : el.offsetHeight
+      reportFit(widget.id, Math.ceil(need + chrome), fitGrows)
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    if (content) ro.observe(content)
+    return () => ro.disconnect()
+  }, [autoHeight, fitGrows, settled, data, reportFit, widget.id])
+
   // BET-3: when a providerTable is supplied, use it directly — skip own fetch.
   useEffect(() => {
     if (providerTable !== null) {
@@ -753,9 +795,9 @@ export default function TableWidget({ widget, providerTable = null }) {
   ) : null
 
   return (
-    <div className="flex flex-col h-full overflow-hidden">
+    <div ref={fitRef} className={autoHeight && fitGrows ? 'flex flex-col overflow-hidden' : 'flex flex-col h-full overflow-hidden'}>
       {caption}
-      <div className="flex-1 min-h-0">
+      <div className={autoHeight && fitGrows ? undefined : 'flex-1 min-h-0'}>
         <DataGrid
           columns={gridColumns}
           rows={data ? data.rows : []}
