@@ -222,7 +222,7 @@ The chart widget renders 17 types via Apache ECharts, all reading from Arrow col
 | **Scatter** | X, Y | color | Correlation; outlier detection |
 | **Bubble** | X, Y | Size, color | Three variables at once (size = magnitude) |
 | **Pie** | Category, Value | — | Part-to-whole with few slices (≤ 8) |
-| **Donut** | Category, Value | — | Part-to-whole; center space for a label |
+| **Donut** | Category, Value | — | Part-to-whole; center space for a label. **Hole size** (Display) sets `config.donutHolePercent`, 0–95% of the ring (same scale as Apex `donut.size`) |
 | **Sankey** | Source, Target, Value | — | Flows between stages or nodes |
 | **Funnel** | Stage/label, Value | — | Conversion funnels; drop-off by step |
 | **Waterfall** | Category, Delta (change) | — | Running total of increments/decrements (a bridge) |
