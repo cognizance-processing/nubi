@@ -42,6 +42,8 @@ const STACKABLE_TYPES = new Set(['bar', 'line', 'area', 'combo'])
 const ORIENTABLE_TYPES = new Set(['bar', 'funnel'])
 // Chart types that support dual y-axis (combo is inherently dual: bars left, lines right)
 const DUAL_AXIS_TYPES = new Set(['line', 'area', 'combo'])
+// Types whose data labels sit above line/scatter points (dataLabels.avoidOverlap).
+const LABEL_SPREAD_TYPES = new Set(['line', 'area', 'combo', 'scatter', 'bubble'])
 
 const VALUE_FORMAT_OPTIONS = [
   { value: '', label: '— auto —' },
@@ -569,6 +571,14 @@ export function ChartConfig({ widget, onChange }) {
               </div>
             )}
           </div>
+        )}
+        {!!cfg.dataLabels && LABEL_SPREAD_TYPES.has(baseType) && (
+          <ToggleRow
+            label="Keep labels apart"
+            hint="Move a number up or down where it would cover another"
+            checked={dataLabelObj.avoidOverlap === true}
+            onChange={v => setDataLabel('avoidOverlap', v ? true : undefined)}
+          />
         )}
 
         {/* Tooltip — on by default; the format applies to the hovered value. */}

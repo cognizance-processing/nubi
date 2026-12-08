@@ -42,7 +42,9 @@
  *   orientation: 'vertical' | 'horizontal',
  *   smooth:    boolean,                   // line/area/fan
  *   areaOpacity: number,                  // 0..1
- *   dataLabels: boolean | { show, format: FormatSpec, position },
+ *   dataLabels: boolean | { show, format: FormatSpec, position, avoidOverlap },
+ *                   avoidOverlap: true moves line/scatter labels apart where two
+ *                   would overlap (see clearLabelTop); off by default.
  *   animation: boolean,
  *   grid:      object,                    // echarts grid override (margins)
  *   xAxis:     AxisSpec,
@@ -535,6 +537,221 @@ function buildMarkPoint(config, theme) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Data labels that keep clear of each other (`dataLabels.avoidOverlap`)
+// ---------------------------------------------------------------------------
+//
+// Two lines with close values put their numbers on top of each other. ECharts'
+// own `labelLayout.moveOverlap: 'shiftY'` does not help on a line chart: it
+// treats every label in the chart as one column and scatters them far from
+// their points. On a category axis the numbers of one category are arranged
+// together instead (planColumn): in the same order as their points, each as
+// close as it can be to its spot above its point, none on top of another and
+// none under the axis line. Anywhere else (numeric x, stacked or log values)
+// each label simply steps clear of the ones already drawn (clearLabelTop).
+// Only labels drawn above their points (the default) are moved.
+
+/** A placed label: its box in chart pixels (y grows down) and its point's y. */
+export interface LabelBox { x: number; y: number; width: number; height: number; pointY: number }
+
+const LABEL_GAP = 1 // px between two labels
+
+function boxesOverlap(a, b) {
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+/**
+ * Top edge for a label `width` x `height` at `x`, whose point spans
+ * `pointTop`..`pointBottom`, that covers none of `placed`. It starts
+ * `distance` px above the point and only ever moves one way: up past labels of
+ * lower points, or under its own point and on down past labels of higher ones.
+ * If going up would leave the chart (y < 0), it goes down instead.
+ */
+export function clearLabelTop(placed: LabelBox[], x: number, width: number, height: number,
+  pointTop: number, pointBottom: number, distance = 5): number {
+  const pointY = (pointTop + pointBottom) / 2
+  const walk = (forceDown: boolean) => {
+    let top = pointTop - distance - height
+    let dir = 0 // -1 up, 1 down, 0 not moved yet
+    for (let n = 0; n <= placed.length + 1; n++) {
+      const box = { x, y: top, width, height }
+      const hit = placed.find((p) => boxesOverlap(box, p))
+      if (!hit) return top
+      if (dir === 0) {
+        dir = forceDown || hit.pointY <= pointY ? 1 : -1
+        if (dir === 1) { top = pointBottom + distance; continue }
+      }
+      top = dir === 1 ? hit.y + hit.height + LABEL_GAP : hit.y - LABEL_GAP - height
+    }
+    return top
+  }
+  const top = walk(false)
+  return top < 0 ? walk(true) : top
+}
+
+/** One label in a category's column: where its point is, and its height. */
+export interface ColumnLabel { key: string; pointTop: number; height: number; fixedTop?: number }
+
+/**
+ * Label tops (px) for one category: in the order of their points, top to
+ * bottom, at least `gap` apart, each as near as possible to `distance` px above
+ * its point (least squares: pool-adjacent-violators on the gap-adjusted tops),
+ * then moved up off the axis line at `bottom` and down from `top`. A label with
+ * `fixedTop` is already drawn there: it does not move and the others go round it.
+ */
+export function planColumn(labels: ColumnLabel[],
+  { distance = 5, gap = LABEL_GAP, bottom = Infinity, top = 0 } = {}): Map<string, number> {
+  const list = labels.map((l, i) => ({ ...l, i })).sort((a, b) => a.pointTop - b.pointTop || a.i - b.i)
+  const n = list.length
+  const offset: number[] = []
+  let run = 0
+  for (const l of list) { offset.push(run); run += l.height + gap }
+  // Blocks of labels that sit edge to edge: weight, weighted sum, last index.
+  const blocks: Array<{ w: number; sum: number; end: number }> = []
+  list.forEach((l, i) => {
+    const fixed = l.fixedTop != null
+    const want = (fixed ? l.fixedTop : l.pointTop - distance - l.height) - offset[i]
+    const w = fixed ? 1e6 : 1
+    blocks.push({ w, sum: w * want, end: i })
+    while (blocks.length > 1) {
+      const b = blocks[blocks.length - 1]
+      const a = blocks[blocks.length - 2]
+      if (a.sum / a.w <= b.sum / b.w) break
+      blocks.splice(blocks.length - 2, 2, { w: a.w + b.w, sum: a.sum + b.sum, end: b.end })
+    }
+  })
+  const tops: number[] = new Array(n)
+  let start = 0
+  for (const b of blocks) {
+    for (let i = start; i <= b.end; i++) tops[i] = b.sum / b.w + offset[i]
+    start = b.end + 1
+  }
+  list.forEach((l, i) => { if (l.fixedTop != null) tops[i] = l.fixedTop })
+  // Off the axis line, then below the top edge (wins if there is not room for both).
+  for (let i = n - 1; i >= 0; i--) {
+    if (list[i].fixedTop != null) continue
+    const limit = (i === n - 1 ? bottom : tops[i + 1] - gap) - list[i].height
+    if (tops[i] > limit) tops[i] = limit
+  }
+  for (let i = 0; i < n; i++) {
+    if (list[i].fixedTop != null) continue
+    const limit = i === 0 ? top : tops[i - 1] + list[i - 1].height + gap
+    if (tops[i] < limit) tops[i] = limit
+  }
+  return new Map(list.map((l, i) => [l.key, tops[i]]))
+}
+
+/**
+ * What a chart's line values are, for planning a category's labels before all
+ * of them are drawn: per series, its value at each category (null = no point),
+ * its y-axis, and whether its labels are planned. Null when the plan cannot
+ * know where points land (not a category x-axis, stacked, log or inverted axis).
+ */
+export interface LabelPlanData { values: Array<Array<number | null>>; axisOf: number[]; planned: boolean[]; floorOf: number[] }
+
+function labelPlanData(option, planned: boolean[]): LabelPlanData | null {
+  const x = Array.isArray(option.xAxis) ? option.xAxis[0] : option.xAxis
+  if (!x || x.type !== 'category') return null
+  const yAxes = Array.isArray(option.yAxis) ? option.yAxis : [option.yAxis]
+  const values: Array<Array<number | null>> = []
+  const axisOf: number[] = []
+  const floorOf: number[] = []
+  for (let i = 0; i < option.series.length; i++) {
+    const s = option.series[i]
+    const axis = s.yAxisIndex || 0
+    axisOf.push(axis)
+    const vals = (Array.isArray(s.data) ? s.data : []).map((d) => {
+      const v = isDeepObject(d) ? d.value : d
+      return typeof v === 'number' && Number.isFinite(v) ? v : null
+    })
+    if (planned[i]) {
+      const y = yAxes[axis] || {}
+      if (s.stack || y.type === 'log' || y.inverse) return null
+      if ((s.data || []).some((d) => Array.isArray(d) || (isDeepObject(d) && Array.isArray(d.value)))) return null
+    }
+    values.push(vals)
+    // Lowest value drawn on each axis (0 if none lower): its line is the floor for labels.
+    for (const v of vals) if (v != null && v < (floorOf[axis] ?? 0)) floorOf[axis] = v
+    if (floorOf[axis] == null) floorOf[axis] = 0
+  }
+  return { values, axisOf, planned, floorOf }
+}
+
+/**
+ * One `labelLayout` callback for every labelled line/scatter series of a chart,
+ * so labels keep clear of each other across series. ECharts calls it once per
+ * label, series by series, on every render and resize; a label seen twice means
+ * a new pass, so everything learned starts again. Positions come from the point
+ * (`rect`), not the label (`labelRect` can still carry the last pass's shift).
+ *
+ * With `plan`, the first two points of an axis give its value -> pixel scale,
+ * so each label's whole category can be laid out (planColumn) with the labels
+ * still to come where their points will be; a point off the scale (by more
+ * than 1.5 px) stops that for its axis. Without it, or until then, a label steps
+ * clear of the labels already drawn (clearLabelTop).
+ */
+export function avoidOverlapLabelLayout(plan: LabelPlanData | null = null) {
+  let placed: LabelBox[] = []
+  let drawn = new Map<string, { top: number; pointTop: number }>()
+  let scale = new Map<number, { a: number; b: number } | null>() // null: not linear, do not plan
+  let first = new Map<number, { v: number; y: number }>()
+  const seen = new Set<string>()
+  return (p) => {
+    const key = `${p.seriesIndex}:${p.dataIndex}`
+    if (seen.has(key)) {
+      seen.clear(); placed = []; drawn = new Map(); scale = new Map(); first = new Map()
+    }
+    seen.add(key)
+    const point = p.rect
+    const label = p.labelRect
+    if (!point || !label || !p.text) return {}
+    const width = label.width
+    const height = label.height
+    const x = point.x + point.width / 2 - width / 2
+    const pointY = point.y + point.height / 2
+    const defaultTop = point.y - 5 - height
+    let top: number | undefined
+    const v = plan ? plan.values[p.seriesIndex]?.[p.dataIndex] ?? null : null
+    if (plan && v != null && plan.planned[p.seriesIndex]) {
+      const axis = plan.axisOf[p.seriesIndex]
+      let m = scale.get(axis)
+      if (m === undefined) {
+        const f = first.get(axis)
+        if (!f) first.set(axis, { v, y: pointY })
+        else if (f.v !== v) {
+          const b = (pointY - f.y) / (v - f.v)
+          m = b < 0 ? { a: f.y - b * f.v, b } : null // higher values must sit higher
+          scale.set(axis, m)
+        }
+      } else if (m && Math.abs(m.a + m.b * v - pointY) > 1.5) {
+        m = null
+        scale.set(axis, null)
+      }
+      if (m) {
+        const col: ColumnLabel[] = []
+        for (let s = 0; s < plan.values.length; s++) {
+          if (!plan.planned[s]) continue
+          const k = `${s}:${p.dataIndex}`
+          const done = drawn.get(k)
+          if (done) { col.push({ key: k, pointTop: done.pointTop, height, fixedTop: done.top }); continue }
+          if (s < p.seriesIndex) continue // its turn has passed without a label: hidden, or no value
+          const vs = plan.values[s][p.dataIndex]
+          if (vs == null) continue
+          if (s === p.seriesIndex) { col.push({ key: k, pointTop: point.y, height }); continue }
+          const ms = scale.get(plan.axisOf[s])
+          if (ms) col.push({ key: k, pointTop: ms.a + ms.b * vs - point.height / 2, height })
+        }
+        const floor = m.a + m.b * plan.floorOf[axis] - 1
+        top = planColumn(col, { bottom: floor }).get(key)
+      }
+    }
+    if (top == null) top = clearLabelTop(placed, x, width, height, point.y, point.y + point.height)
+    drawn.set(key, { top, pointTop: point.y })
+    placed.push({ x, y: top, width, height, pointY })
+    return top === defaultTop ? {} : { dy: top - defaultTop }
+  }
+}
+
 // Attach markLine/markPoint/dataLabels to cartesian series.
 function decorateCartesian(option, config, theme, locale) {
   if (!Array.isArray(option.series) || !option.series.length) return
@@ -553,13 +770,21 @@ function decorateCartesian(option, config, theme, locale) {
     }
     if (fmt) labelObj.formatter = (p) => fmt(Array.isArray(p.value) ? p.value[1] : p.value)
   }
+  const spreading = labelObj && labelObj.show && isDeepObject(dl) && dl.avoidOverlap === true
+  const planned: boolean[] = []
   option.series.forEach((s, i) => {
     if (ml && i === 0) s.markLine = ml
     if (mp && i === 0) s.markPoint = mp
+    planned[i] = false
     if (labelObj && (s.type === 'bar' || s.type === 'line' || s.type === 'scatter')) {
       s.label = deepMerge(labelObj, s.label || {})
+      planned[i] = !!spreading && s.type !== 'bar' && s.label.position === 'top'
     }
   })
+  if (planned.some(Boolean)) {
+    const layout = avoidOverlapLabelLayout(labelPlanData(option, planned))
+    option.series.forEach((s, i) => { if (planned[i]) s.labelLayout = layout })
+  }
 }
 
 /** Parse '#rgb' / '#rrggbb' / 'rgb(...)' / 'rgba(...)' into 0-255 channels, or null. */
