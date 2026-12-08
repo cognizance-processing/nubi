@@ -12,7 +12,7 @@ import {
   buildChartOption, tableView, makeFormatter, deepMerge,
   SUPPORTED_TYPES, DEFAULT_PALETTE, gaugeScaleLabelFormatter,
   lerpGaugeArcColor, GAUGE_ARC_START, GAUGE_ARC_END, gaugeTargetValue,
-  resolveGaugeArcCaps,
+  resolveGaugeArcCaps, clearLabelTop, avoidOverlapLabelLayout, planColumn,
 } from '../widgets/chart-options.js'
 
 // Generic categorical sample (x = category, y = value, color = group).
@@ -572,6 +572,192 @@ describe('buildChartOption — reference lines & annotations', () => {
       config: { dataLabels: true },
     })
     expect(opt.series[0].label.show).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// dataLabels.avoidOverlap — line labels kept clear of each other
+// ---------------------------------------------------------------------------
+
+describe('dataLabels.avoidOverlap', () => {
+  const TREND = [
+    { m: '2026-03', active: 8402, lost: 6345, added: 6542, ret: 1894 },
+    { m: '2026-04', active: 7695, lost: 352, added: 492, ret: 2116 },
+  ]
+  const comboOpt = (dataLabels) => buildChartOption({
+    type: 'combo', table: TREND,
+    encoding: { x: 'm', lines: ['active', 'lost', 'added', 'ret'] },
+    config: { dataLabels },
+  })
+
+  test('off by default: no labelLayout on any series', () => {
+    const opt = comboOpt({ show: true })
+    expect(opt.series.every((s) => s.labelLayout === undefined)).toBe(true)
+  })
+
+  test('on: every line shares one labelLayout callback', () => {
+    const opt = comboOpt({ show: true, avoidOverlap: true })
+    const lines = opt.series.filter((s) => s.type === 'line')
+    expect(lines.length).toBe(4)
+    expect(typeof lines[0].labelLayout).toBe('function')
+    expect(lines.every((s) => s.labelLayout === lines[0].labelLayout)).toBe(true)
+  })
+
+  test('bars and labels not drawn above their points are left alone', () => {
+    const bar = buildChartOption({
+      type: 'bar', table: CAT_ROWS, encoding: { x: 'month', y: 'sales' },
+      config: { dataLabels: { avoidOverlap: true } },
+    })
+    expect(bar.series[0].labelLayout).toBeUndefined()
+    const inside = comboOpt({ position: 'inside', avoidOverlap: true })
+    expect(inside.series.every((s) => s.labelLayout === undefined)).toBe(true)
+    const hidden = comboOpt({ show: false, avoidOverlap: true })
+    expect(hidden.series.every((s) => s.labelLayout === undefined)).toBe(true)
+  })
+})
+
+describe('clearLabelTop — where a label goes', () => {
+  // Labels 40 x 14 px, points 2 px tall, ECharts' 5 px label distance.
+  const W = 40
+  const H = 14
+  const at = (pointTop) => ({ x: 100, y: pointTop - 5 - H, width: W, height: H, pointY: pointTop + 1 })
+
+  test('free spot: straight above its point', () => {
+    expect(clearLabelTop([], 100, W, H, 200, 202)).toBe(200 - 5 - H)
+  })
+
+  test('the other point is lower: goes above that label', () => {
+    const lower = at(210) // its label spans 191..205
+    expect(clearLabelTop([lower], 100, W, H, 200, 202)).toBe(191 - 1 - H)
+  })
+
+  test('the other point is higher: goes under its own point', () => {
+    const higher = at(195)
+    expect(clearLabelTop([higher], 100, W, H, 200, 202)).toBe(202 + 5)
+  })
+
+  test('equal points: the second label goes under', () => {
+    expect(clearLabelTop([at(200)], 100, W, H, 200, 202)).toBe(207)
+  })
+
+  test('keeps going the same way past a stack of labels', () => {
+    const a = at(210)
+    const b = { ...at(210), y: a.y - 1 - H } // already moved above a
+    expect(clearLabelTop([a, b], 100, W, H, 200, 202)).toBe(b.y - 1 - H)
+  })
+
+  test('labels that do not overlap sideways do not move each other', () => {
+    expect(clearLabelTop([{ ...at(210), x: 200 }], 100, W, H, 200, 202)).toBe(181)
+  })
+
+  test('would leave the top of the chart: goes under its point instead', () => {
+    const lower = at(20) // label spans 1..15
+    expect(clearLabelTop([lower], 100, W, H, 12, 14)).toBe(14 + 5)
+  })
+})
+
+describe('planColumn — the labels of one category', () => {
+  const H = 14 // label height; 1 px gap; labels start 5 px above their point
+  const tops = (m, keys) => keys.map((k) => Math.round(m.get(k) * 10) / 10)
+
+  test('far apart: each just above its point', () => {
+    const m = planColumn([
+      { key: 'a', pointTop: 100, height: H },
+      { key: 'b', pointTop: 300, height: H },
+    ])
+    expect(tops(m, ['a', 'b'])).toEqual([81, 281])
+  })
+
+  test('two close points: stacked in the order of the points, split evenly', () => {
+    const m = planColumn([
+      { key: 'lower', pointTop: 102, height: H },
+      { key: 'upper', pointTop: 100, height: H },
+    ])
+    expect(tops(m, ['upper', 'lower'])).toEqual([74.5, 89.5]) // 6.5 up, 6.5 down, 15 apart
+  })
+
+  test('never under the axis line: a stack near the bottom moves up', () => {
+    const m = planColumn([
+      { key: 'avg', pointTop: 189, height: H },
+      { key: 'new', pointTop: 195, height: H },
+      { key: 'ret', pointTop: 196, height: H },
+    ], { bottom: 199 })
+    expect(tops(m, ['avg', 'new', 'ret'])).toEqual([155, 170, 185])
+  })
+
+  test('a label already drawn stays put; the others go round it', () => {
+    const m = planColumn([
+      { key: 'drawn', pointTop: 100, height: H, fixedTop: 81 },
+      { key: 'next', pointTop: 102, height: H },
+    ])
+    expect(tops(m, ['drawn', 'next'])).toEqual([81, 96])
+  })
+
+  test('labels never overlap, whatever the points', () => {
+    let seed = 3
+    const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n }
+    for (let run = 0; run < 200; run++) {
+      const labels = Array.from({ length: 2 + rnd(6) }, (_, i) => ({ key: `k${i}`, pointTop: 50 + rnd(200), height: H }))
+      const m = planColumn(labels, { bottom: 400 })
+      const sorted = [...m.values()].sort((a, b) => a - b)
+      for (let i = 1; i < sorted.length; i++) expect(sorted[i] - sorted[i - 1]).toBeGreaterThanOrEqual(H + 1 - 1e-9)
+      const byPoint = [...labels].sort((a, b) => a.pointTop - b.pointTop).map((l) => m.get(l.key))
+      expect(byPoint).toEqual([...byPoint].sort((a, b) => a - b)) // same order as the points
+    }
+  })
+})
+
+describe('avoidOverlapLabelLayout — the ECharts callback', () => {
+  // ECharts passes the point's rect and the label's rect (global pixels).
+  const call = (fn, seriesIndex, dataIndex, pointTop) => fn({
+    seriesIndex, dataIndex, text: '6,000',
+    rect: { x: 99, y: pointTop, width: 2, height: 2 },
+    labelRect: { x: 80, y: pointTop - 19, width: 40, height: 14 },
+  })
+
+  test('first label stays; a close lower one goes under its own point', () => {
+    const fn = avoidOverlapLabelLayout()
+    expect(call(fn, 0, 0, 200)).toEqual({})
+    expect(call(fn, 1, 0, 204)).toEqual({ dy: (204 + 2 + 5) - (204 - 5 - 14) })
+  })
+
+  test('a label seen again starts a new pass (resize, re-render)', () => {
+    const fn = avoidOverlapLabelLayout()
+    call(fn, 0, 0, 200)
+    call(fn, 1, 0, 204)
+    expect(call(fn, 0, 0, 300)).toEqual({}) // new pass: nothing placed yet
+    expect(call(fn, 1, 0, 400)).toEqual({}) // far apart now
+  })
+
+  test('with the chart values: a category is planned once the axis scale is known', () => {
+    // Two lines on one axis, pixels = 300 - 10 * value. ECharts goes series by series.
+    const plan = { values: [[10, 20], [9.8, 5]], axisOf: [0, 0], planned: [true, true], floorOf: [0] }
+    const fn = avoidOverlapLabelLayout(plan)
+    const at = (s, d, v) => call(fn, s, d, 300 - 10 * v - 1)
+    expect(at(0, 0, 10)).toEqual({}) // first point: scale not known yet, drawn above its point
+    expect(at(0, 1, 20)).toEqual({}) // scale known now; its category has no close neighbour
+    // 9.8 sits 2 px under 10: its label goes straight under the one already drawn.
+    expect(at(1, 0, 9.8)).toEqual({ dy: (180 + 15) - (201 - 5 - 14) })
+    expect(at(1, 1, 5)).toEqual({})
+  })
+
+  test('with the chart values: the label still to come is made room for', () => {
+    const plan = { values: [[10, 20, 30], [5, 1, 30.2]], axisOf: [0, 0], planned: [true, true], floorOf: [0] }
+    const fn = avoidOverlapLabelLayout(plan)
+    const at = (s, d, v) => call(fn, s, d, 400 - 10 * v - 1)
+    at(0, 0, 10)
+    at(0, 1, 20)
+    // Category 2: series 0 (30) is drawn before series 1 (30.2, 2 px higher), so
+    // it is planned under the space kept for the higher one.
+    const first = at(0, 2, 30)
+    expect(first.dy).toBeGreaterThan(0)
+    const second = at(1, 2, 30.2)
+    expect(second.dy).toBeLessThan(0)
+  })
+
+  test('labels without text or rects are skipped', () => {
+    const fn = avoidOverlapLabelLayout()
+    expect(fn({ seriesIndex: 0, dataIndex: 0, text: '', rect: null, labelRect: null })).toEqual({})
   })
 })
 
