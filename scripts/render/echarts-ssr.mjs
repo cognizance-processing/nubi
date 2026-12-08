@@ -337,13 +337,26 @@ function buildScatter(colMap, xCol, yCol, config = {}) {
   }
 }
 
+/**
+ * Donut ring radii from `config.donutHolePercent` (Apex `donut.size` scale:
+ * hole diameter as a % of the outer diameter, clamped 0..95). Mirrors
+ * `donutRadius` in embed/widgets/chart-options.ts — keep the two in sync.
+ */
+function donutRadius(config) {
+  const raw = config && config.donutHolePercent
+  const n = Number(raw)
+  if (raw == null || raw === '' || !Number.isFinite(n)) return ['48%', '72%']
+  const pct = Math.min(95, Math.max(0, n))
+  return [`${+(72 * pct / 100).toFixed(2)}%`, '72%']
+}
+
 function buildPie(colMap, xCol, yCol, donut = false, config = {}) {
   const names = toStrings(colMap[xCol] || [])
   const vals = toNumbers(colMap[yCol] || [])
   if (!names.length) return emptyOption()
   const palette = resolvePalette(config)
   const pieData = names.map((n, i) => ({ name: n, value: vals[i] }))
-  const radius = donut ? ['40%', '65%'] : '65%'
+  const radius = donut ? donutRadius(config) : '65%'
   return {
     color: palette,
     backgroundColor: 'transparent',

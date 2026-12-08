@@ -50,11 +50,17 @@
  *   y2Axis:    AxisSpec,                  // secondary / dual y-axis
  *   referenceLines: ReferenceLine[],      // markLine entries (e.g. targets)
  *   annotations:    Annotation[],         // markPoint entries
+ *   donutHolePercent: number,             // donut only: hole diameter as % of the ring's
+ *                   outer diameter, 0..95 (clamped). Same scale as Apex
+ *                   plotOptions.pie.donut.size, so legacy values copy across
+ *                   as-is: inner radius = 72% * n / 100, outer stays 72%.
+ *                   Unset -> ['48%', '72%'] (≈ 67). See donutRadius.
  *   centerLabel:    boolean | { text?, format?, fontSize?, color?, index? },  // pie/donut
  *                   only: a big centered number/label (e.g. "97.4%"). text
  *                   defaults to the `index`-th segment's share (default 0 —
  *                   the first/meaningful slice of a value+remainder ring),
  *                   formatted via `format` (FormatSpec) or a plain "N.N%".
+ *                   Centred on the ring (series center), so it follows hole size.
  *   barMaxWidth: number | null,           // bar/combo: cap bar width; null = no cap
  *   lineAxis:  'left' | 'right',          // combo: axis the lines read from (default right)
  *   lineColors: string[],                 // combo: line colours, independent of the bars
@@ -1023,6 +1029,19 @@ function buildScatter(table, e, config, theme, locale, { bubble = false } = {}) 
   }
 }
 
+/**
+ * Donut ring radii from `config.donutHolePercent` (Apex `donut.size` scale:
+ * hole diameter as a % of the outer diameter). The outer radius is fixed at
+ * 72%; unset or non-numeric keeps the historical ['48%', '72%'].
+ * Mirrored in scripts/render/echarts-ssr.mjs — keep the two in sync.
+ */
+function donutRadius(config) {
+  const n = Number(config.donutHolePercent)
+  if (config.donutHolePercent == null || config.donutHolePercent === '' || !Number.isFinite(n)) return ['48%', '72%']
+  const pct = Math.min(95, Math.max(0, n))
+  return [`${+(72 * pct / 100).toFixed(2)}%`, '72%']
+}
+
 function buildPie(table, e, config, theme, locale, { donut = false } = {}) {
   const nameRaw = table.col(e.x || e.label)
   const valRaw = table.col(e.y || e.value)
@@ -1041,14 +1060,16 @@ function buildPie(table, e, config, theme, locale, { donut = false } = {}) {
     : legendConfig(isDeepObject(config.legend) ? config : { legend: { position: 'bottom' } }, theme)
 
   const frame = baseFrame(config, theme, locale, { trigger: 'item', noGrid: true })
+  // Shared by the series and the centre label so the label always sits on the ring's centre.
+  const center = ['50%', '46%']
   const option: Record<string, any> = {
     ...frame,
     legend: legendCfg,
     series: [{
       type: 'pie', name: e.y || e.value,
       data: names.map((name, i) => ({ name, value: vals[i] })),
-      radius: donut ? ['48%', '72%'] : ['0%', '68%'],
-      center: ['50%', '46%'],
+      radius: donut ? donutRadius(config) : ['0%', '68%'],
+      center,
       // `dataLabels.position: 'inside'` draws the label on the slice itself and
       // drops the leader line — outside labels need horizontal room the tile
       // often doesn't have, and get clipped. `dataLabels.formatter` overrides
@@ -1079,16 +1100,29 @@ function buildPie(table, e, config, theme, locale, { donut = false } = {}) {
       const clFmt = cl.format ? makeFormatter(cl.format, locale) : null
       text = clFmt ? clFmt(share) : `${share.toFixed(1)}%`
     }
-    option.graphic = [{
-      type: 'text', left: 'center', top: '42%', z: 10,
-      style: {
-        text, fontSize: cl.fontSize || 22, fontWeight: 600,
-        fill: cl.color || theme.fg, align: 'center',
-      },
-    }]
+    option.graphic = [centerLabelGraphic(center, {
+      text, fontSize: cl.fontSize || 22, fontWeight: 600,
+      fill: cl.color || theme.fg,
+    })]
   }
 
   return option
+}
+
+/**
+ * Centre-label graphic anchored on the ring's centre (`series[0].center`).
+ * A plain text graphic's `top` places its TOP EDGE, so the old `top: '42%'`
+ * sat a few px high, by an amount that varied with tile height. Instead a
+ * zero-size group (`bounding: 'raw'` = position by its own origin, not its
+ * children's box) is placed at the centre, and the text is centred on that
+ * origin. The hole is always concentric with the ring, so hole size never
+ * moves this point.
+ */
+function centerLabelGraphic(center, style) {
+  return {
+    type: 'group', left: center[0], top: center[1], bounding: 'raw', z: 10,
+    children: [{ type: 'text', z: 10, style: { ...style, align: 'center', verticalAlign: 'middle' } }],
+  }
 }
 
 /**
@@ -1961,6 +1995,8 @@ const INTERPRETED_KEYS = new Set([
   'smooth', 'areaOpacity', 'dataLabels', 'animation', 'grid', 'xAxis', 'yAxis',
   'y2Axis', 'referenceLines', 'annotations', 'locale', 'echarts', 'max', 'min',
   'centerLabel',
+  // donut: hole size (read by buildPie via donutRadius, not a raw ECharts key).
+  'donutHolePercent',
   // gauge: needle vs ring (read by buildGauge, not a raw ECharts key).
   'gaugeStyle',
   // gauge arc colours — read by buildGauge, not raw ECharts keys.

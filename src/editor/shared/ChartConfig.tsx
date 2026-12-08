@@ -659,6 +659,30 @@ export function ChartConfig({ widget, onChange }) {
           />
         )}
 
+        {/* Donut hole size — % of the ring's outer diameter (same scale as the
+            legacy Apex donut "Center size"). Unset keeps the default ring. */}
+        {baseType === 'donut' && (
+          <div>
+            <div className="flex items-center justify-between">
+              <FieldLabel>Hole size ({cfg.donutHolePercent ?? 67}%)</FieldLabel>
+              {cfg.donutHolePercent != null && (
+                <button
+                  type="button"
+                  className="text-[12px] text-muted hover:text-fg underline"
+                  onClick={() => setConfig('donutHolePercent', undefined)}
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+            <input
+              type="range" min={0} max={95} step={1} className="w-full"
+              value={cfg.donutHolePercent ?? 67}
+              onChange={e => setConfig('donutHolePercent', parseInt(e.target.value, 10))}
+            />
+          </div>
+        )}
+
         {/* Smooth lines (line/area/fan and combo line series) */}
         {(baseType === 'line' || baseType === 'area' || baseType === 'fan' || baseType === 'combo') && (
           <ToggleRow
