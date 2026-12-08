@@ -14,6 +14,11 @@ Conventions:
 
 ### Added
 
+- **Donut hole size.** Donut charts get a **Hole size** slider (Display section)
+  stored as `config.donutHolePercent`: the hole's diameter as a percentage of the
+  ring, 0 to 95, on the same scale as ApexCharts `plotOptions.pie.donut.size`.
+  Unset keeps the current ring. Server-rendered (static) exports follow the same
+  setting.
 - **Self-service password reset.** **Forgot password?** on the sign-in page now
   works: it emails a single-use link (30 minutes, at most three usable at a time)
   that opens a page to choose a new password. New endpoints
@@ -150,6 +155,9 @@ Conventions:
 - **SMTP certificates are verified.** Outbound email (reports, invoices, password
   resets) now checks the mail server's TLS certificate. For a relay with a
   self-signed certificate set `SMTP_TLS_VERIFY=false`.
+- **Exported donuts match the live chart.** Server-rendered (static export) donuts used
+  a thinner, smaller ring than the dashboard (40%/65% radii); they now use the
+  same 48%/72% ring.
 
 ### Security
 
@@ -163,6 +171,8 @@ Conventions:
 
 ### Fixed
 
+- **Donut/pie centre label now sits in the middle of the ring** (it was slightly
+  high, by an amount that varied with tile height). It stays centred at any hole size.
 - **Invite Copy link after refresh.** Settings → Members → **Copy link** now
   copies the invite's existing link instead of quietly making a new one (which
   broke any link already shared). If the browser blocks the clipboard, the link

@@ -293,7 +293,7 @@ describe('buildChartOption — every chart type returns a valid option', () => {
       config: { centerLabel: { text: '97.4%' } },
     })
     expect(opt.graphic).toBeTruthy()
-    expect(opt.graphic[0].style.text).toBe('97.4%')
+    expect(opt.graphic[0].children[0].style.text).toBe('97.4%')
   })
 
   test('donut centerLabel defaults to the FIRST segment share, not the largest', () => {
@@ -304,7 +304,50 @@ describe('buildChartOption — every chart type returns a valid option', () => {
       type: 'donut', table: rows, encoding: { x: 'seg', y: 'v' },
       config: { centerLabel: true },
     })
-    expect(opt.graphic[0].style.text).toBe('7.8%')
+    expect(opt.graphic[0].children[0].style.text).toBe('7.8%')
+  })
+
+  const donutRows = [{ seg: 'A', v: 60 }, { seg: 'B', v: 40 }]
+  const donutRadiusFor = (config, type = 'donut') => buildChartOption({
+    type, table: donutRows, encoding: { x: 'seg', y: 'v' }, config,
+  }).series[0].radius
+
+  test('donut keeps the default 48%/72% ring when donutHolePercent is unset', () => {
+    expect(donutRadiusFor({})).toEqual(['48%', '72%'])
+  })
+
+  test('donutHolePercent maps Apex donut.size scale to the inner radius (outer fixed at 72%)', () => {
+    expect(donutRadiusFor({ donutHolePercent: 65 })).toEqual(['46.8%', '72%'])
+    expect(donutRadiusFor({ donutHolePercent: 50 })).toEqual(['36%', '72%'])
+    expect(donutRadiusFor({ donutHolePercent: 0 })).toEqual(['0%', '72%'])
+  })
+
+  test('donutHolePercent is clamped to 0..95 and never leaks into the option', () => {
+    expect(donutRadiusFor({ donutHolePercent: 120 })).toEqual(['68.4%', '72%'])
+    expect(donutRadiusFor({ donutHolePercent: -10 })).toEqual(['0%', '72%'])
+    const opt = buildChartOption({
+      type: 'donut', table: donutRows, encoding: { x: 'seg', y: 'v' }, config: { donutHolePercent: 40 },
+    })
+    expect(opt).not.toHaveProperty('donutHolePercent')
+  })
+
+  test.each([
+    ['donut, hole unset', 'donut', {}],
+    ['donut, small hole', 'donut', { donutHolePercent: 10 }],
+    ['donut, large hole', 'donut', { donutHolePercent: 95 }],
+    ['pie', 'pie', {}],
+  ])('centerLabel is anchored on the series centre (%s)', (_name, type, extra) => {
+    const opt = buildChartOption({
+      type, table: donutRows, encoding: { x: 'seg', y: 'v' }, config: { centerLabel: true, ...extra },
+    })
+    const g = opt.graphic[0]
+    const [cx, cy] = opt.series[0].center
+    expect(g).toMatchObject({ type: 'group', left: cx, top: cy, bounding: 'raw' })
+    expect(g.children[0].style).toMatchObject({ align: 'center', verticalAlign: 'middle' })
+  })
+
+  test('pie ignores donutHolePercent', () => {
+    expect(donutRadiusFor({ donutHolePercent: 40 }, 'pie')).toEqual(['0%', '68%'])
   })
 })
 
