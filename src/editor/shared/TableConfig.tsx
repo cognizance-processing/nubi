@@ -628,6 +628,9 @@ export function TableConfig({ widget, onChange }) {
         <ToggleRow label="Summary row" hint="Totals under the last row, using each column's aggregation"
           checked={props.summaryRow === true}
           onChange={v => setProps('summaryRow', v ? true : undefined)} />
+        <ToggleRow label="Fit height to rows" hint="On the board the box is as tall as the rows shown, and pushes what is below down when rows are added"
+          checked={props.autoHeight === true}
+          onChange={v => setProps('autoHeight', v ? true : undefined)} />
         {props.appearance === 'report' && (
           <ToggleRow label="Wrap headers at _" hint="Long column names may break after an underscore, so columns can be narrower"
             checked={props.wrapHeaders === true}
