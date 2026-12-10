@@ -68,9 +68,9 @@ const require = createRequire(import.meta.url)
 // own) because it will walk up to the real repo root where node_modules lives.
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, resolve } from 'path'
-import { existsSync, readFileSync } from 'fs'
+import { existsSync, readFileSync, realpathSync } from 'fs'
 import { safeColor, safePalette } from './colors.mjs'
-import { presetPalette } from './chart-palettes.mjs'
+import { presetPalette, presetConfigFor } from './chart-palettes.mjs'
 import { scrubRenderedHtml } from './option-scrub.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -963,7 +963,8 @@ export function buildChartOption(widget, colMap) {
   const chartType = (widget.chart_type || 'bar').toLowerCase()
   const enc = widget.encoding || {}
   const props = widget.props || {}
-  const config = widget.config || {}
+  // Excluded types build from a copy without palettePreset (chart-palettes.mjs).
+  const config = presetConfigFor(chartType, widget.config || {})
   const xCol = enc.x || ''
   const yCol = enc.y || ''
   const colorCol = enc.color || ''
@@ -1906,9 +1907,14 @@ async function main() {
 }
 
 // Run only when executed (`node scripts/render/echarts-ssr.mjs`), not when a
-// test imports buildChartOption. Case-insensitive: Windows drive letters vary.
-const invokedPath = process.argv[1] ? resolve(process.argv[1]) : ''
-const isMain = invokedPath.toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()
+// test imports buildChartOption. Compare real paths: Node builds
+// import.meta.url from the realpath, but the caller may pass a path through a
+// symlink / junction. Case-insensitive: Windows drive letters vary.
+function realPathOrResolved(p) {
+  try { return realpathSync(p) } catch { return resolve(p) }
+}
+const invokedPath = process.argv[1] ? realPathOrResolved(process.argv[1]) : ''
+const isMain = invokedPath.toLowerCase() === realPathOrResolved(fileURLToPath(import.meta.url)).toLowerCase()
 if (isMain) {
   main().catch(err => {
     process.stderr.write(`[echarts-ssr] fatal: ${err.message}\n${err.stack}\n`)
