@@ -38,6 +38,7 @@
  *   legend:    boolean | { show, position: 'top'|'bottom'|'left'|'right', ... },
  *   tooltip:   boolean | { ...echarts tooltip, valueFormat: FormatSpec },
  *   palette:   string[] | string,        // custom colors; string -> theme token key
+ *   palettePreset: string,               // 'palette1'…'palette16' (custom palette wins)
  *   stack:     boolean | 'normal' | 'percent',   // bar/area/combo-bar stacking (percent = 100%)
  *   orientation: 'vertical' | 'horizontal',
  *   smooth:    boolean,                   // line/area/fan
@@ -94,6 +95,7 @@
  */
 
 import { scrubRenderedHtml } from '../../scripts/render/option-scrub.mjs'
+import { presetPalette } from '../../scripts/render/chart-palettes.mjs'
 import { humaniseColumn } from './column-labels.js'
 
 // ---------------------------------------------------------------------------
@@ -353,6 +355,8 @@ function resolveTheme(theme) {
 
 function resolvePalette(config, theme) {
   if (Array.isArray(config.palette) && config.palette.length) return config.palette
+  const preset = presetPalette(config)
+  if (preset) return preset
   if (typeof config.palette === 'string' && theme[config.palette]) return [theme[config.palette]]
   return theme.palette
 }
@@ -976,16 +980,17 @@ function buildBar(table, e, config, theme, locale) {
     // a single categorical breakdown, e.g. "revenue by product"). Otherwise all
     // bars share palette[0]. Generic — any single-series bar/hbar can opt in.
     const radius = horizontal ? [0, 2, 2, 0] : [2, 2, 0, 0]
+    const palette = resolvePalette(config, theme)
     if (config.colorByPoint) {
       series = [{
         type: 'bar', name: humaniseColumn(e.y), barMaxWidth: config.barMaxWidth === undefined ? 40 : config.barMaxWidth ?? undefined,
-        data: vals.map((v, i) => ({ value: v, itemStyle: { color: theme.palette[i % theme.palette.length], borderRadius: radius } })),
+        data: vals.map((v, i) => ({ value: v, itemStyle: { color: palette[i % palette.length], borderRadius: radius } })),
       }]
     } else {
       series = [{
         type: 'bar', name: humaniseColumn(e.y), data: vals,
         barMaxWidth: config.barMaxWidth === undefined ? 40 : config.barMaxWidth ?? undefined,
-        itemStyle: { color: theme.palette[0], borderRadius: radius },
+        itemStyle: { color: palette[0], borderRadius: radius },
       }]
     }
   }
@@ -2212,7 +2217,7 @@ function emptyOption(theme) {
 // Keys we interpret ourselves — everything else in config is treated as a raw
 // ECharts passthrough that deep-merges (and wins) over our computed option.
 const INTERPRETED_KEYS = new Set([
-  'title', 'subtitle', 'legend', 'tooltip', 'palette', 'heatColors', 'heatColorBy', 'heatGap', 'heatGapColor', 'yInverse', 'xLabelRotate', 'stack', 'orientation',
+  'title', 'subtitle', 'legend', 'tooltip', 'palette', 'palettePreset', 'heatColors', 'heatColorBy', 'heatGap', 'heatGapColor', 'yInverse', 'xLabelRotate', 'stack', 'orientation',
   // map-only: the geometry name and the choropleth end-stops. Without these
   // here they fall through to the raw-ECharts passthrough and land as unknown
   // top-level option keys.

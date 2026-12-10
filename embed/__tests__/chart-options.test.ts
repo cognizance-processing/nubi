@@ -263,6 +263,39 @@ describe('buildChartOption — every chart type returns a valid option', () => {
     expect(data.map((d: any) => d.itemStyle.color)).toEqual(['#111', '#222', '#111'])
   })
 
+  test('bar palette precedence: custom palette > palettePreset > app theme', () => {
+    const rows = [{ m: 'Jan', count: 5 }, { m: 'Feb', count: 7 }]
+    const base = { type: 'bar', table: rows, encoding: { x: 'm', y: 'count' } }
+    const theme = { palette: ['#aaaaaa', '#bbbbbb'] }
+    const app = buildChartOption({ ...base, theme, config: {} })
+    expect(app.color).toEqual(theme.palette)
+    expect(buildChartOption({ ...base, theme, config: { palettePreset: 'app' } }).color).toEqual(theme.palette)
+    expect(buildChartOption({ ...base, theme, config: { palettePreset: 'nope' } }).color).toEqual(theme.palette)
+    const preset = buildChartOption({ ...base, theme, config: { palettePreset: 'palette13' } })
+    expect(preset.color).toEqual(['#20b9cd', '#4dc7d7', '#79d5e1', '#a6e3eb'])
+    expect((preset.series as any[])[0].itemStyle.color).toBe('#20b9cd')
+    const custom = buildChartOption({ ...base, theme, config: { palettePreset: 'palette13', palette: ['#111111'] } })
+    expect(custom.color).toEqual(['#111111'])
+    expect((custom.series as any[])[0].itemStyle.color).toBe('#111111')
+  })
+
+  test('bar colorByPoint (vertical + horizontal) cycles the preset palette', () => {
+    const rows = [{ m: 'a', v: 1 }, { m: 'b', v: 2 }, { m: 'c', v: 3 }, { m: 'd', v: 4 }, { m: 'e', v: 5 }]
+    for (const [type, config] of [['bar', {}], ['bar', { orientation: 'horizontal' }]] as const) {
+      const opt = buildChartOption({
+        type, table: rows, encoding: { x: 'm', y: 'v' },
+        config: { ...config, colorByPoint: true, palettePreset: 'palette14' },
+      })
+      const colors = (opt.series as any[])[0].data.map((d: any) => d.itemStyle.color)
+      expect(colors, type).toEqual(['#6ebbfd', '#8bc9fd', '#a8d6fe', '#c5e4fe', '#6ebbfd'])
+    }
+  })
+
+  test('palettePreset is interpreted, not passed through to ECharts', () => {
+    const opt = buildChartOption({ type: 'bar', table: [{ m: 'a', v: 1 }], encoding: { x: 'm', y: 'v' }, config: { palettePreset: 'palette1' } })
+    expect((opt as any).palettePreset).toBeUndefined()
+  })
+
   test('barMaxWidth null removes the default cap', () => {
     const rows = [{ m: 'Jan', count: 5 }]
     const capped = buildChartOption({ type: 'combo', table: rows, encoding: { x: 'm', bars: ['count'] } })
