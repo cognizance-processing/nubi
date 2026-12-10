@@ -1284,3 +1284,40 @@ class TestTextEffectiveContent:
 
     def test_query_negative_row_is_first(self):
         assert self._content({"source": "query", "row": -2}) == "Acme"
+
+
+# ---------------------------------------------------------------------------
+# renderer_fingerprint — stored thumbnails must invalidate on renderer edits
+# ---------------------------------------------------------------------------
+
+
+class TestRendererFingerprint:
+    def test_hashes_every_local_module_echarts_ssr_imports(self):
+        import os
+        import re
+
+        from app.dashboards import svg_render
+
+        with open(svg_render._ECHARTS_SSR_SCRIPT, encoding="utf-8") as fh:
+            src = fh.read()
+        render_dir = os.path.dirname(svg_render._ECHARTS_SSR_SCRIPT)
+        local = re.findall(r"from '\./([\w.-]+\.mjs)'", src)
+        assert "chart-palettes.mjs" in local
+        hashed = {os.path.normcase(p) for p in svg_render._RENDERER_SOURCES}
+        for name in local:
+            assert os.path.normcase(os.path.join(render_dir, name)) in hashed, name
+
+    def test_editing_a_source_changes_the_fingerprint(self, tmp_path, monkeypatch):
+        from app.dashboards import svg_render
+
+        palettes = tmp_path / "chart-palettes.mjs"
+        palettes.write_text("palette13: ['#20b9cd']\n", encoding="utf-8")
+        monkeypatch.setattr(svg_render, "_RENDERER_SOURCES", (str(palettes),))
+        svg_render.renderer_fingerprint.cache_clear()
+        try:
+            before = svg_render.renderer_fingerprint()
+            palettes.write_text("palette13: ['#20b9ce']\n", encoding="utf-8")
+            svg_render.renderer_fingerprint.cache_clear()
+            assert svg_render.renderer_fingerprint() != before
+        finally:
+            svg_render.renderer_fingerprint.cache_clear()
