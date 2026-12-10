@@ -31,6 +31,7 @@ import { titleText, withTitleText } from './titleValue.js'
 import { parseNumberInput } from './numberInput.js'
 import { registeredMaps, mapLabel, mapCategory } from '../../lib/maps.js'
 import { DEFAULT_PALETTE, GAUGE_ARC_START, GAUGE_ARC_END } from '../../lib/chartOptionShared.js'
+import { PALETTE_PRESET_OPTIONS } from '../../../scripts/render/chart-palettes.mjs'
 
 // Chart types that use an x/y cartesian axis system (show axis config +
 // reference lines). Combo is cartesian too — buildCombo() honours axes and
@@ -72,7 +73,7 @@ function SeriesList({ label, hint, series, columns, onChange }) {
     const j = i + dir
     if (j < 0 || j >= series.length) return
     const next = series.slice()
-    ;[next[i], next[j]] = [next[j], next[i]]
+      ;[next[i], next[j]] = [next[j], next[i]]
     onChange(next)
   }
   const available = columns.filter(c => !series.includes(c))
@@ -217,9 +218,8 @@ export function ChartConfig({ widget, onChange }) {
                     type="button"
                     onClick={() => applySuggestion(s)}
                     title={active ? 'Re-apply the suggested columns' : `Switch to ${CHART_LABELS[s.type] ?? s.type} with these columns`}
-                    className={`w-full text-left flex items-start gap-2 p-2 rounded-lg border transition-all focus:outline-none focus:ring-2 focus:ring-ring/50 ${
-                      active ? 'bg-[var(--accent-soft)] border-[var(--ink)] text-fg' : 'bg-surface border-border hover:border-fg'
-                    }`}
+                    className={`w-full text-left flex items-start gap-2 p-2 rounded-lg border transition-all focus:outline-none focus:ring-2 focus:ring-ring/50 ${active ? 'bg-[var(--accent-soft)] border-[var(--ink)] text-fg' : 'bg-surface border-border hover:border-fg'
+                      }`}
                   >
                     <span className={`mt-0.5 shrink-0 w-6 h-6 rounded-md flex items-center justify-center ${active ? 'bg-[var(--ink)] text-[var(--ink-fg)]' : 'bg-surface-2 text-muted'}`}>
                       <Icon size={13} />
@@ -248,11 +248,10 @@ export function ChartConfig({ widget, onChange }) {
               <button
                 key={t}
                 onClick={() => onChange({ ...widget, chart_type: t })}
-                className={`flex flex-col items-center justify-center gap-1 h-14 px-1 text-[10px] font-medium rounded-lg border capitalize transition-all focus:outline-none focus:ring-2 focus:ring-ring/50 ${
-                  active
+                className={`flex flex-col items-center justify-center gap-1 h-14 px-1 text-[10px] font-medium rounded-lg border capitalize transition-all focus:outline-none focus:ring-2 focus:ring-ring/50 ${active
                     ? 'bg-[var(--ink)] text-[var(--ink-fg)] border-[var(--ink)]'
                     : 'bg-surface text-muted border-border hover:border-fg hover:text-fg'
-                }`}
+                  }`}
               >
                 <Icon size={16} className={active ? '' : 'text-muted'} />
                 {label}
@@ -702,6 +701,30 @@ export function ChartConfig({ widget, onChange }) {
           />
         )}
 
+        {/* Theme palette preset (bar only; legacy hbar too). Picking a preset
+            clears the custom palette, which would otherwise win over it. */}
+        {(baseType === 'bar' || baseType === 'hbar') && (
+          <div>
+            <FieldLabel>Theme palette</FieldLabel>
+            <select
+              className={selectCls}
+              value={cfg.palettePreset || 'app'}
+              onChange={e => {
+                const v = e.target.value
+                if (v === 'app') { setConfig('palettePreset', undefined); return }
+                onChange({ ...widget, config: { ...cfg, palettePreset: v, palette: undefined } })
+              }}
+            >
+              <optgroup label="Nubi">
+                <option value="app">App theme</option>
+              </optgroup>
+              <optgroup label="Presets">
+                {PALETTE_PRESET_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+              </optgroup>
+            </select>
+          </div>
+        )}
+
         {/* Custom palette */}
         <div>
           <FieldLabel>Custom palette (comma-separated hex)</FieldLabel>
@@ -717,6 +740,9 @@ export function ChartConfig({ widget, onChange }) {
               setConfig('palette', colors.length ? colors : undefined)
             }}
           />
+          {(baseType === 'bar' || baseType === 'hbar') && (
+            <p className="text-[10px] text-muted/70 mt-1">Overrides the theme palette when set.</p>
+          )}
         </div>
 
         {/* Chart title */}
