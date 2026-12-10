@@ -289,9 +289,12 @@ function widgetsForTab(spec, activeTabId) {
 // measured pixel width of a ref'd element; GridCanvas itself does NOT need this for
 // placement (columns are 1fr) — we use it only to compute the desktop design width
 // and the auto-fit zoom.
-function useElementWidth(initialWidth = 900) {
+// `pausedRef` (optional): while `.current` is true, observations are stashed
+// instead of set (no editor re-render per frame); `flush()` applies the latest.
+function useElementWidth(initialWidth = 900, pausedRef?: React.RefObject<boolean>) {
   const [width, setWidth] = useState(initialWidth)
   const observerRef = useRef(null)
+  const pendingWidthRef = useRef<number | null>(null)
   // A CALLBACK ref, not a plain useRef + `useEffect(..., [])`: the plain-ref
   // version only ever tried to attach the ResizeObserver once, right after
   // the component's FIRST render — if the ref'd element didn't exist yet at
@@ -310,15 +313,22 @@ function useElementWidth(initialWidth = 900) {
     if (!el || typeof ResizeObserver === 'undefined') return
     const ro = new ResizeObserver(entries => {
       const w = entries[0]?.contentRect?.width
-      if (w && w > 0) setWidth(w)
+      if (!w || w <= 0) return
+      if (pausedRef?.current) pendingWidthRef.current = w
+      else setWidth(w)
     })
     ro.observe(el)
     observerRef.current = ro
     // Seed immediately so the first paint isn't stuck on the initial value.
     const w0 = el.getBoundingClientRect().width
     if (w0 > 0) setWidth(w0)
+  }, [pausedRef])
+  const flush = useCallback(() => {
+    const w = pendingWidthRef.current
+    pendingWidthRef.current = null
+    if (w != null) setWidth(w)
   }, [])
-  return { width, containerRef }
+  return { width, containerRef, flush }
 }
 
 // ---------------------------------------------------------------------------
@@ -3195,77 +3205,231 @@ function ToolbarPopover({ icon: Icon, label, title, tooltip, testId, active, chi
 }
 
 // ---------------------------------------------------------------------------
-// Right-panel width resize hook (desktop lg+). Mirrors QueryWorkspace's
-// useResizableHeight: mousedown on the handle, window mousemove/mouseup.
+// Right-panel width resize hook (desktop lg+). Pointer-captured drag on the
+// handle (mouse, touch, pen), plus arrow keys when the handle is focused.
+//
+// Model: the preference (widthRef) is the user's preferred width (MIN..MAX, never viewport-
+// clamped, persisted). `displayWidth` is what is drawn: the preference clamped to
+// 50vw for the current window. Narrowing the window shrinks only the display;
+// widening it restores the saved preference without touching storage.
 // ---------------------------------------------------------------------------
 
 const RIGHT_PANEL_MIN_W = 280
 const RIGHT_PANEL_MAX_W = 720
 const RIGHT_PANEL_DEFAULT_W = 320
+const RIGHT_PANEL_KEY_STEP = 16
 const RIGHT_PANEL_WIDTH_KEY = 'nubi:editor:rightPanelWidth'
 
-function clampRightPanelWidth(w: number) {
-  const viewportMax = typeof window !== 'undefined'
-    ? Math.min(RIGHT_PANEL_MAX_W, window.innerWidth * 0.5)
+function rightPanelViewportMax() {
+  return typeof window !== 'undefined'
+    ? Math.max(RIGHT_PANEL_MIN_W, Math.min(RIGHT_PANEL_MAX_W, Math.floor(window.innerWidth * 0.5)))
     : RIGHT_PANEL_MAX_W
-  return Math.round(Math.max(RIGHT_PANEL_MIN_W, Math.min(viewportMax, w)))
+}
+
+/** Effective (drawn) width: MIN..min(MAX, 50vw). Mirrors the aside's `lg:max-w-[50vw]`. */
+function clampRightPanelWidth(w: number) {
+  return Math.round(Math.max(RIGHT_PANEL_MIN_W, Math.min(rightPanelViewportMax(), w)))
 }
 
 function readSavedRightPanelWidth() {
   try {
     const n = Number(localStorage.getItem(RIGHT_PANEL_WIDTH_KEY))
-    return Number.isFinite(n) && n > 0 ? clampRightPanelWidth(n) : RIGHT_PANEL_DEFAULT_W
+    // No viewport clamp here: keep the preference intact on narrow windows.
+    return Number.isFinite(n) && n > 0
+      ? Math.round(Math.max(RIGHT_PANEL_MIN_W, Math.min(RIGHT_PANEL_MAX_W, n)))
+      : RIGHT_PANEL_DEFAULT_W
   } catch {
     return RIGHT_PANEL_DEFAULT_W
   }
 }
 
-function useResizablePanelWidth() {
-  const [width, setWidth] = useState(readSavedRightPanelWidth)
+function saveRightPanelWidth(w: number) {
+  try { localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(w)) } catch { /* storage unavailable */ }
+}
+
+type PanelResizeCallbacks = { onResizeStart?: () => void, onResizeEnd?: () => void }
+
+function useResizablePanelWidth(
+  asideRef: React.RefObject<HTMLElement | null>,
+  callbacks: PanelResizeCallbacks = {},
+) {
+  // Preference lives in a ref: only displayWidth drives rendering.
+  const [initialWidth] = useState(readSavedRightPanelWidth)
+  const widthRef = useRef(initialWidth)
+  const [displayWidth, setDisplayWidth] = useState(() => clampRightPanelWidth(initialWidth))
+  const [maxWidth, setMaxWidth] = useState(rightPanelViewportMax)
   const cleanupRef = useRef<(() => void) | null>(null)
+  const callbacksRef = useRef(callbacks)
+  useEffect(() => { callbacksRef.current = callbacks })
 
   useEffect(() => () => cleanupRef.current?.(), [])
 
-  const startDrag = useCallback((e: React.MouseEvent) => {
+  // Commit a new preferred width (one React render) and optionally persist it.
+  const commit = useCallback((w: number, persist: boolean) => {
+    const next = clampRightPanelWidth(w)
+    widthRef.current = next
+    setDisplayWidth(next)
+    setMaxWidth(rightPanelViewportMax())
+    if (persist) saveRightPanelWidth(next)
+  }, [])
+
+  // Window resize: re-derive the drawn width from the preference. No storage
+  // write. setState bails out when unchanged, so most frames don't re-render.
+  useEffect(() => {
+    let raf = 0
+    const onResize = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(() => {
+        setDisplayWidth(clampRightPanelWidth(widthRef.current))
+        setMaxWidth(rightPanelViewportMax())
+      })
+    }
+    window.addEventListener('resize', onResize)
+    return () => {
+      cancelAnimationFrame(raf)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [])
+
+  const startDrag = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 || !e.isPrimary) return
+    const aside = asideRef.current
+    if (!aside) return
     e.preventDefault()
+    cleanupRef.current?.()
+
+    const handle = e.currentTarget
+    const pointerId = e.pointerId
     const startX = e.clientX
-    const startW = width
+    // Start from what is on screen, not React state (which may exceed 50vw).
+    const startW = clampRightPanelWidth(aside.getBoundingClientRect().width)
     let latest = startW
+    let moved = false
     const prevUserSelect = document.body.style.userSelect
     const prevCursor = document.body.style.cursor
     document.body.style.userSelect = 'none'
     document.body.style.cursor = 'col-resize'
+    // Capture keeps events on the handle even over iframes or outside the window.
+    try { handle.setPointerCapture(pointerId) } catch { /* pointer already gone */ }
+    callbacksRef.current.onResizeStart?.()
 
     // Handle sits on the panel's LEFT edge: dragging left widens it.
-    const onMove = (me: MouseEvent) => {
-      latest = Math.max(RIGHT_PANEL_MIN_W, Math.min(RIGHT_PANEL_MAX_W, startW + (startX - me.clientX)))
-      setWidth(latest)
+    // displayWidth is set on every move (the only source of `--rp-w`). This
+    // hook lives in EditorRightAside, so a move re-renders that small wrapper,
+    // not DashboardEditor (its children are elements created by the editor).
+    const onMove = (pe: PointerEvent) => {
+      if (pe.pointerId !== pointerId) return
+      if ((pe.buttons & 1) === 0) { end(); return }
+      const next = clampRightPanelWidth(startW + (startX - pe.clientX))
+      if (next === latest) return
+      latest = next
+      moved = true
+      setDisplayWidth(next)
     }
     const cleanup = () => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
+      handle.removeEventListener('pointermove', onMove)
+      handle.removeEventListener('pointerup', end)
+      handle.removeEventListener('pointercancel', end)
+      handle.removeEventListener('lostpointercapture', end)
+      window.removeEventListener('blur', end)
+      try { if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId) } catch { /* ignore */ }
       document.body.style.userSelect = prevUserSelect
       document.body.style.cursor = prevCursor
       cleanupRef.current = null
+      callbacksRef.current.onResizeEnd?.()
     }
-    const onUp = () => {
+    function end() {
+      // A click without movement is not a resize: don't overwrite the saved width.
+      if (moved) commit(latest, true)
       cleanup()
-      const final = clampRightPanelWidth(latest)
-      setWidth(final)
-      try { localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(final)) } catch { /* storage unavailable */ }
     }
     cleanupRef.current = cleanup
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-  }, [width])
+    handle.addEventListener('pointermove', onMove)
+    handle.addEventListener('pointerup', end)
+    handle.addEventListener('pointercancel', end)
+    handle.addEventListener('lostpointercapture', end)
+    window.addEventListener('blur', end)
+  }, [asideRef, commit])
+
+  // Keyboard on the focused separator: ArrowLeft widens, ArrowRight narrows,
+  // Home/End jump to min/max. State updates per key; storage on key release.
+  const pendingKeySaveRef = useRef(false)
+  const onKeyDown = useCallback((e: React.KeyboardEvent) => {
+    const cur = clampRightPanelWidth(widthRef.current)
+    let next: number | null = null
+    if (e.key === 'ArrowLeft') next = cur + RIGHT_PANEL_KEY_STEP
+    else if (e.key === 'ArrowRight') next = cur - RIGHT_PANEL_KEY_STEP
+    else if (e.key === 'Home') next = RIGHT_PANEL_MIN_W
+    else if (e.key === 'End') next = rightPanelViewportMax()
+    if (next == null) return
+    e.preventDefault()
+    pendingKeySaveRef.current = true
+    commit(next, false)
+  }, [commit])
+  const onKeyUp = useCallback(() => {
+    if (!pendingKeySaveRef.current) return
+    pendingKeySaveRef.current = false
+    saveRightPanelWidth(widthRef.current)
+  }, [])
 
   // Double-click the handle: back to the default and forget the saved width.
   const resetWidth = useCallback(() => {
-    setWidth(RIGHT_PANEL_DEFAULT_W)
+    commit(RIGHT_PANEL_DEFAULT_W, false)
     try { localStorage.removeItem(RIGHT_PANEL_WIDTH_KEY) } catch { /* storage unavailable */ }
-  }, [])
+  }, [commit])
 
-  return { width, startDrag, resetWidth }
+  return { displayWidth, minWidth: RIGHT_PANEL_MIN_W, maxWidth, startDrag, onKeyDown, onKeyUp, resetWidth }
+}
+
+// RHS gutter + <aside>. Owns the width state so a drag re-renders only this
+// wrapper: `children` are elements DashboardEditor already created, so React
+// skips them when only displayWidth changes.
+function EditorRightAside({ ariaLabel, onResizeStart, onResizeEnd, children }: PanelResizeCallbacks & {
+  ariaLabel: string
+  children: React.ReactNode
+}) {
+  const asideRef = useRef<HTMLElement | null>(null)
+  const resize = useResizablePanelWidth(asideRef, { onResizeStart, onResizeEnd })
+  return (
+    <>
+      {/* Desktop-only resize gutter. A zero-width in-flow slot so the handle
+          straddles the panel's left border (3px each side) instead of
+          covering the panel's own content. */}
+      <div className="hidden lg:block relative w-0 shrink-0 z-20">
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="vertical"
+          aria-label="Resize side panel"
+          aria-valuemin={resize.minWidth}
+          aria-valuemax={resize.maxWidth}
+          aria-valuenow={resize.displayWidth}
+          onPointerDown={resize.startDrag}
+          onKeyDown={resize.onKeyDown}
+          onKeyUp={resize.onKeyUp}
+          onDoubleClick={resize.resetWidth}
+          title="Drag to resize · double-click to reset"
+          className="absolute inset-y-0 -left-[3px] w-1.5 cursor-col-resize touch-none hover:bg-accent-soft active:bg-accent focus-visible:bg-accent focus-visible:outline-none transition-colors"
+          data-testid="editor-right-panel-resize-handle"
+        />
+      </div>
+      <aside
+        ref={asideRef}
+        className={[
+          'border-l border-border bg-surface flex flex-col overflow-hidden',
+          'hidden md:flex',
+          'lg:relative lg:w-[var(--rp-w)] lg:max-w-[50vw] lg:shrink-0',
+          'md:fixed md:inset-y-0 md:right-0 md:z-30 md:w-80 md:shadow-pop',
+          'lg:shadow-none',
+        ].join(' ')}
+        style={{ '--rp-w': `${resize.displayWidth}px` } as React.CSSProperties}
+        aria-label={ariaLabel}
+        data-testid="editor-right-panel"
+      >
+        {children}
+      </aside>
+    </>
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -3448,8 +3612,6 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
   const [rightCollapsed, setRightCollapsed] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 1024
   )
-  // Desktop (lg+) right-panel width; lives here so it survives collapse/expand.
-  const { width: rightPanelWidth, startDrag: startRightPanelResize, resetWidth: resetRightPanelWidth } = useResizablePanelWidth()
   // Mobile/tablet sheet state: which sheet is open (null = closed)
   // 'palette' | 'config' | 'chat' | 'board' | null
   const [mobileSheet, setMobileSheet] = useState(null)
@@ -3479,7 +3641,21 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
     return () => { cancelled = true }
   }, [])
 
-  const { width: canvasWidth, containerRef: canvasRef } = useElementWidth(900)
+  // RHS panel-resize gate (mirrors isDraggingRef / frozenLayoutsRef for grid
+  // drags). While true, canvas-width observations are stashed rather than set,
+  // so designWidth / fitZoom / effectiveZoom and GridCanvas `width`/`zoom` stay
+  // at their pre-drag values and the editor does not re-render per pixel.
+  // Trade-off: below DESKTOP_MIN_WIDTH (or with a manual zoom) the grid's CSS
+  // zoom lags until release. Chart tiles still resize live: at zoom 1 the frame
+  // is `100%` wide (frameFluid below), so they follow <main> through layout and
+  // each EChart's own ResizeObserver. On release the width is flushed once.
+  const isPanelResizingRef = useRef(false)
+  const { width: canvasWidth, containerRef: canvasRef, flush: flushCanvasWidth } = useElementWidth(900, isPanelResizingRef)
+  const handlePanelResizeStart = useCallback(() => { isPanelResizingRef.current = true }, [])
+  const handlePanelResizeEnd = useCallback(() => {
+    isPanelResizingRef.current = false
+    flushCanvasWidth()
+  }, [flushCanvasWidth])
   // The scrollable canvas viewport (pan surface + pinch-zoom target).
   const mainRef = useRef(null)
   const { topbarSlot, setPageOwnsChat } = useUi()
@@ -3531,6 +3707,10 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
   const effectiveZoom = zoomMode === 'fit'
     ? fitZoom
     : Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoomMode))
+  // Frame width == measured canvas width at zoom 1 (wide desktop): size it as
+  // 100% so it tracks <main> by layout alone, identical at rest. This is what
+  // keeps chart tiles resizing live while canvasWidth is paused for a panel drag.
+  const frameFluid = device === 'desktop' && effectiveZoom === 1 && designWidth === canvasWidth
   // Mirror the live zoom so the (once-bound) pinch handler can read it.
   const effectiveZoomRef = useRef(effectiveZoom)
   useEffect(() => { effectiveZoomRef.current = effectiveZoom }, [effectiveZoom])
@@ -4834,14 +5014,16 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
             <div
               className="mx-auto transition-[width,height]"
               style={{
-                width: designWidth * effectiveZoom,
+                width: frameFluid ? '100%' : designWidth * effectiveZoom,
+                minWidth: frameFluid ? DESKTOP_MIN_WIDTH : undefined,
                 height: effectiveZoom !== 1 ? deviceDashHeight * effectiveZoom : undefined,
               }}
             >
               <div
                 className={device === 'desktop' ? '' : 'rounded-xl border border-frame-line bg-bg overflow-hidden'}
                 style={{
-                  width: designWidth,
+                  width: frameFluid ? '100%' : designWidth,
+                  minWidth: frameFluid ? DESKTOP_MIN_WIDTH : undefined,
                   transform: effectiveZoom !== 1 ? `scale(${effectiveZoom})` : undefined,
                   transformOrigin: 'top left',
                 }}
@@ -5031,14 +5213,16 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
                 <div
                   className="mx-auto transition-[width,height]"
                   style={{
-                    width: designWidth * effectiveZoom,
+                    width: frameFluid ? '100%' : designWidth * effectiveZoom,
+                    minWidth: frameFluid ? DESKTOP_MIN_WIDTH : undefined,
                     height: effectiveZoom !== 1 ? deviceDashHeight * effectiveZoom : undefined,
                   }}
                 >
                 <div
                   className={device === 'desktop' ? '' : 'rounded-xl border border-frame-line bg-bg overflow-hidden'}
                   style={{
-                    width: designWidth,
+                    width: frameFluid ? '100%' : designWidth,
+                    minWidth: frameFluid ? DESKTOP_MIN_WIDTH : undefined,
                     transform: effectiveZoom !== 1 ? `scale(${effectiveZoom})` : undefined,
                     transformOrigin: 'top left',
                   }}
@@ -5183,29 +5367,11 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
               Tablet (md–lg): slide-over drawer (fixed, z-30, 320px), toggled by the top-bar buttons.
               Mobile (<md): hidden — uses the bottom sheet instead. */}
           {!rightCollapsed && (
-            <aside
-              className={[
-                'border-l border-border bg-surface flex flex-col overflow-hidden',
-                'hidden md:flex',
-                'lg:relative lg:w-[var(--rp-w)] lg:max-w-[50vw] lg:shrink-0',
-                'md:fixed md:inset-y-0 md:right-0 md:z-30 md:w-80 md:shadow-pop',
-                'lg:shadow-none',
-              ].join(' ')}
-              style={{ '--rp-w': `${rightPanelWidth}px` } as React.CSSProperties}
-              aria-label={RIGHT_PANEL_TITLES[rightPanel] ?? 'Configure'}
-              data-testid="editor-right-panel"
+            <EditorRightAside
+              ariaLabel={RIGHT_PANEL_TITLES[rightPanel] ?? 'Configure'}
+              onResizeStart={handlePanelResizeStart}
+              onResizeEnd={handlePanelResizeEnd}
             >
-              {/* Desktop-only drag handle on the left border */}
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize side panel"
-                onMouseDown={startRightPanelResize}
-                onDoubleClick={resetRightPanelWidth}
-                title="Drag to resize · double-click to reset"
-                className="hidden lg:block absolute inset-y-0 left-0 w-1.5 z-10 cursor-col-resize hover:bg-accent-soft active:bg-accent transition-colors"
-                data-testid="editor-right-panel-resize-handle"
-              />
               {/* Panel header */}
               <div className="nbc-panel-head">
                 <span className="nbc-label">
@@ -5231,7 +5397,7 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
                 {renderRightPanelBody()}
               </div>
               {((rightPanel === 'config' && selectedWidget) || rightPanel === 'board') && renderSaveFooter()}
-            </aside>
+            </EditorRightAside>
           )}
           </div>
         </div>
