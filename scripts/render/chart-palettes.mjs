@@ -27,11 +27,30 @@ export const PALETTE_PRESETS = Object.freeze({
 
 /** Inspector options, in display order. */
 export const PALETTE_PRESET_OPTIONS = Object.freeze(
-  Object.keys(PALETTE_PRESETS).map((value) => {
-    const n = Number(value.slice('palette'.length))
-    return { value, label: n >= 11 ? `Palette ${n} -Mac` : `Palette ${n}` }
-  }),
+  Object.keys(PALETTE_PRESETS).map((value) => ({
+    value, label: `Palette ${value.slice('palette'.length)}`,
+  })),
 )
+
+/**
+ * Chart types that ignore `palettePreset` (and get no Theme palette dropdown):
+ * their colours carry meaning or have their own settings, so a series palette
+ * would only partly apply. Waterfall / candlestick: up/down = gain/loss.
+ * Gauge: arc colour settings + the needle's theme bands. Heatmap: a value
+ * ramp. Map: a two-stop low/high choropleth.
+ */
+export const PRESET_EXCLUDED_CHART_TYPES = Object.freeze(['waterfall', 'candlestick', 'gauge', 'heatmap', 'map'])
+
+/**
+ * The config a renderer should build `chartType` from: a shallow copy without
+ * `palettePreset` for excluded types, else `config` itself. Never mutates the
+ * caller's object (it is usually `widget.config`).
+ */
+export function presetConfigFor(chartType, config) {
+  if (!config || !PRESET_EXCLUDED_CHART_TYPES.includes(chartType) || !('palettePreset' in config)) return config
+  const { palettePreset: _ignored, ...rest } = config
+  return rest
+}
 
 /** The preset colours a config asks for, or null (unset, 'app', unknown id). */
 export function presetPalette(config) {

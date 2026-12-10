@@ -1,7 +1,7 @@
 // Palette presets are shared by the SPA/embed builder and the SSR renderer.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { PALETTE_PRESETS, PALETTE_PRESET_OPTIONS, presetPalette } from './chart-palettes.mjs'
+import { PALETTE_PRESETS, PALETTE_PRESET_OPTIONS, PRESET_EXCLUDED_CHART_TYPES, presetConfigFor, presetPalette } from './chart-palettes.mjs'
 import { safeColor } from './colors.mjs'
 
 test('sixteen presets, every entry a plain hex colour', () => {
@@ -12,12 +12,12 @@ test('sixteen presets, every entry a plain hex colour', () => {
   }
 })
 
-test('labels follow the Keydash names', () => {
+test('labels are Palette 1 to Palette 16', () => {
   assert.equal(PALETTE_PRESET_OPTIONS.length, 16)
   assert.deepEqual(PALETTE_PRESET_OPTIONS[0], { value: 'palette1', label: 'Palette 1' })
   assert.deepEqual(PALETTE_PRESET_OPTIONS[9], { value: 'palette10', label: 'Palette 10' })
-  assert.deepEqual(PALETTE_PRESET_OPTIONS[10], { value: 'palette11', label: 'Palette 11 -Mac' })
-  assert.deepEqual(PALETTE_PRESET_OPTIONS[15], { value: 'palette16', label: 'Palette 16 -Mac' })
+  assert.deepEqual(PALETTE_PRESET_OPTIONS[10], { value: 'palette11', label: 'Palette 11' })
+  assert.deepEqual(PALETTE_PRESET_OPTIONS[15], { value: 'palette16', label: 'Palette 16' })
 })
 
 test('presetPalette returns a copy for known ids and null otherwise', () => {
@@ -28,4 +28,16 @@ test('presetPalette returns a copy for known ids and null otherwise', () => {
   for (const cfg of [undefined, null, {}, { palettePreset: 'app' }, { palettePreset: 'toString' }, { palettePreset: 3 }]) {
     assert.equal(presetPalette(cfg), null)
   }
+})
+
+test('presetConfigFor strips palettePreset on a copy for excluded types only', () => {
+  assert.deepEqual([...PRESET_EXCLUDED_CHART_TYPES].sort(), ['candlestick', 'gauge', 'heatmap', 'map', 'waterfall'])
+  const config = { palettePreset: 'palette13', palette: ['#111111'], gaugeStyle: 'ring' }
+  const out = presetConfigFor('gauge', config)
+  assert.deepEqual(out, { palette: ['#111111'], gaugeStyle: 'ring' })
+  assert.notEqual(out, config)
+  assert.equal(config.palettePreset, 'palette13')
+  assert.equal(presetConfigFor('pie', config), config)
+  const plain = { gaugeStyle: 'ring' }
+  assert.equal(presetConfigFor('gauge', plain), plain)
 })
