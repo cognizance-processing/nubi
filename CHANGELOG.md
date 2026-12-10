@@ -16,8 +16,8 @@ Conventions:
 
 - **Chart palette presets.** Charts get a **Theme palette** dropdown (Display
   section): **App theme** (unchanged default) or **Palette 1** to **Palette 16**,
-  stored as `config.palettePreset`. A non-empty custom palette still wins, then
-  the preset, then the app theme. It applies to every chart that draws from the
+  stored as `config.palettePreset`. A custom palette with at least one valid
+  colour still wins, then the preset, then the app theme. It applies to every chart that draws from the
   series palette (bar, pie, line, scatter and so on), and the setting is kept
   when you switch chart type. Five types have no dropdown and ignore a saved
   preset, where it would only partly apply: waterfall and candlestick (up/down
@@ -25,7 +25,10 @@ Conventions:
   (value colour ramp) and map (two-colour low/high scale).
   Server-rendered exports use the same preset and custom colours, and now honour
   **Colour by category** on single-series bars. With **App theme**, PDF and
-  thumbnail colours may still differ slightly from the app, as before.
+  thumbnail colours may still differ slightly from the app, as before. Box
+  plots now fill with a light tint of the first palette colour in both the app
+  and exports. Some presets include very light colours (for example in
+  Palettes 1, 7 and 10) that show up poorly on light backgrounds and in exports.
 - **Donut hole size.** Donut charts get a **Hole size** slider (Display section)
   stored as `config.donutHolePercent`: the hole's diameter as a percentage of the
   ring, 0 to 95, on the same scale as ApexCharts `plotOptions.pie.donut.size`.
@@ -190,6 +193,12 @@ Conventions:
 
 ### Fixed
 
+- **Dual-axis line/area with one custom colour.** When `config.palette` has a
+  single entry, the second Y-axis series no longer reuses that colour; it uses
+  the theme's second series colour so Y and Y2 stay distinct.
+- **Invalid custom palette in the live app.** Values in **Custom palette** that
+  are not safe colours no longer block a **Theme palette** preset in the
+  dashboard (matching export behaviour).
 - **Server-side render entry.** The SSR script now still runs when the repo is
   reached through a symlinked or junctioned path, instead of exiting with no
   output (blank exports and thumbnails).
