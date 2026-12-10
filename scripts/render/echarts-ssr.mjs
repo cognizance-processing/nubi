@@ -69,7 +69,7 @@ const require = createRequire(import.meta.url)
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, resolve } from 'path'
 import { existsSync, readFileSync, realpathSync } from 'fs'
-import { safeColor, safePalette } from './colors.mjs'
+import { safeColor, safePalette, hexWithAlpha } from './colors.mjs'
 import { presetPalette, presetConfigFor } from './chart-palettes.mjs'
 import { scrubRenderedHtml } from './option-scrub.mjs'
 
@@ -635,10 +635,15 @@ function buildBoxplot(colMap, xCol, yCol, config = {}) {
     const q = (p) => arr[Math.min(arr.length - 1, Math.max(0, Math.round((arr.length - 1) * p)))]
     return [arr[0], q(0.25), q(0.5), q(0.75), arr[arr.length - 1]]
   })
+  const palette = resolvePalette(config)
   return {
     ...baseAxesOption(names),
-    color: resolvePalette(config),
-    series: [{ type: 'boxplot', data: boxes }],
+    color: palette,
+    // Matches the live builder (chart-options.ts): palette[0] border, 25% tint fill.
+    series: [{
+      type: 'boxplot', data: boxes,
+      itemStyle: { color: hexWithAlpha(palette[0], 0.25, 'rgba(99,102,241,0.25)'), borderColor: palette[0] },
+    }],
   }
 }
 
