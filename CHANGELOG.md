@@ -14,6 +14,13 @@ Conventions:
 
 ### Added
 
+- **Bar chart palette presets.** Bar charts get a **Theme palette** dropdown
+  (Display section): **App theme** (unchanged default) or **Palette 1** to
+  **Palette 16**, stored as `config.palettePreset`. A non-empty custom palette
+  still wins, then the preset, then the app theme. Server-rendered exports use
+  the same preset and custom colours, and now honour **Colour by category** on
+  single-series bars. With **App theme**, PDF and thumbnail colours may still
+  differ slightly from the app, as before.
 - **Donut hole size.** Donut charts get a **Hole size** slider (Display section)
   stored as `config.donutHolePercent`: the hole's diameter as a percentage of the
   ring, 0 to 95, on the same scale as ApexCharts `plotOptions.pie.donut.size`.
@@ -171,6 +178,11 @@ Conventions:
 
 ### Fixed
 
+- **Horizontal bar charts export horizontally.** A bar chart with
+  **Orientation: horizontal** drew vertical bars in PDF/SVG exports and
+  thumbnails; it now matches the dashboard (categories down the side), for
+  plain, colour-by-category and grouped bars. Legacy `hbar` widgets render
+  through the same path and now honour `encoding.color` too.
 - **Donut/pie centre label now sits in the middle of the ring** (it was slightly
   high, by an amount that varied with tile height). It stays centred at any hole size.
 - **Invite Copy link after refresh.** Settings → Members → **Copy link** now
