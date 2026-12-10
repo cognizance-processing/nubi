@@ -22,6 +22,7 @@
     "typecheck:all": "npm run typecheck && npm run typecheck:embed && npm run typecheck:sdk",
     "test:dash": "node --import tsx --test 'src/**/*.test.{mjs,ts,tsx}'",
     "test:embed": "vitest run --config embed/vitest.config.ts",
+    "test:render": "node --test \"scripts/render/*.test.mjs\"",
     "test:embed:watch": "vitest --config embed/vitest.config.ts",
     "test:e2e": "playwright test",
     "test:e2e:embed": "playwright test --config embed/e2e/playwright.config.ts",

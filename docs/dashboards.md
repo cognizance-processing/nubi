@@ -245,7 +245,7 @@ Open the **Display** section in Configure:
 - **Legend** — hidden, or positioned top / bottom / left / right.
 - **Data labels** — show the value on each element.
 - **Smooth curves** (line / area / fan).
-- **Theme palette** (bar) — **App theme** (the default) or one of sixteen presets, **Palette 1** to **Palette 16**, stored as `config.palettePreset`. Picking a preset clears any custom palette.
+- **Theme palette** — **App theme** (the default) or one of sixteen presets, **Palette 1** to **Palette 16**, stored as `config.palettePreset`. Picking a preset clears any custom palette; switching chart type keeps it. Not offered, and a saved preset is ignored, on: **waterfall** and **candlestick** (up/down colours mean gain/loss), **gauge** (its own arc colour settings and theme bands), **heatmap** (a value colour ramp) and **map** (a two-colour low/high scale).
 - **Custom palette** — a comma-separated list of hex colors overrides the theme series colors, and a **Theme palette** preset when both are set.
 - **Title** and **Height (px)**.
 - **Max (gauge range)** — the top of a gauge's scale.
