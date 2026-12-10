@@ -3195,6 +3195,80 @@ function ToolbarPopover({ icon: Icon, label, title, tooltip, testId, active, chi
 }
 
 // ---------------------------------------------------------------------------
+// Right-panel width resize hook (desktop lg+). Mirrors QueryWorkspace's
+// useResizableHeight: mousedown on the handle, window mousemove/mouseup.
+// ---------------------------------------------------------------------------
+
+const RIGHT_PANEL_MIN_W = 280
+const RIGHT_PANEL_MAX_W = 720
+const RIGHT_PANEL_DEFAULT_W = 320
+const RIGHT_PANEL_WIDTH_KEY = 'nubi:editor:rightPanelWidth'
+
+function clampRightPanelWidth(w: number) {
+  const viewportMax = typeof window !== 'undefined'
+    ? Math.min(RIGHT_PANEL_MAX_W, window.innerWidth * 0.5)
+    : RIGHT_PANEL_MAX_W
+  return Math.round(Math.max(RIGHT_PANEL_MIN_W, Math.min(viewportMax, w)))
+}
+
+function readSavedRightPanelWidth() {
+  try {
+    const n = Number(localStorage.getItem(RIGHT_PANEL_WIDTH_KEY))
+    return Number.isFinite(n) && n > 0 ? clampRightPanelWidth(n) : RIGHT_PANEL_DEFAULT_W
+  } catch {
+    return RIGHT_PANEL_DEFAULT_W
+  }
+}
+
+function useResizablePanelWidth() {
+  const [width, setWidth] = useState(readSavedRightPanelWidth)
+  const cleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => cleanupRef.current?.(), [])
+
+  const startDrag = useCallback((e: React.MouseEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startW = width
+    let latest = startW
+    const prevUserSelect = document.body.style.userSelect
+    const prevCursor = document.body.style.cursor
+    document.body.style.userSelect = 'none'
+    document.body.style.cursor = 'col-resize'
+
+    // Handle sits on the panel's LEFT edge: dragging left widens it.
+    const onMove = (me: MouseEvent) => {
+      latest = Math.max(RIGHT_PANEL_MIN_W, Math.min(RIGHT_PANEL_MAX_W, startW + (startX - me.clientX)))
+      setWidth(latest)
+    }
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      document.body.style.userSelect = prevUserSelect
+      document.body.style.cursor = prevCursor
+      cleanupRef.current = null
+    }
+    const onUp = () => {
+      cleanup()
+      const final = clampRightPanelWidth(latest)
+      setWidth(final)
+      try { localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(final)) } catch { /* storage unavailable */ }
+    }
+    cleanupRef.current = cleanup
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }, [width])
+
+  // Double-click the handle: back to the default and forget the saved width.
+  const resetWidth = useCallback(() => {
+    setWidth(RIGHT_PANEL_DEFAULT_W)
+    try { localStorage.removeItem(RIGHT_PANEL_WIDTH_KEY) } catch { /* storage unavailable */ }
+  }, [])
+
+  return { width, startDrag, resetWidth }
+}
+
+// ---------------------------------------------------------------------------
 // DashboardEditor — main export
 // ---------------------------------------------------------------------------
 
