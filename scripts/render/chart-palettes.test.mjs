@@ -12,6 +12,12 @@ test('sixteen presets, every entry a plain hex colour', () => {
   }
 })
 
+test('no preset repeats a colour', () => {
+  for (const [id, colors] of Object.entries(PALETTE_PRESETS)) {
+    assert.equal(new Set(colors.map((c) => c.toLowerCase())).size, colors.length, id)
+  }
+})
+
 test('labels are Palette 1 to Palette 16', () => {
   assert.equal(PALETTE_PRESET_OPTIONS.length, 16)
   assert.deepEqual(PALETTE_PRESET_OPTIONS[0], { value: 'palette1', label: 'Palette 1' })

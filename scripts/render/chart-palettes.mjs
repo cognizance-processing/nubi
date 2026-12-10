@@ -18,7 +18,7 @@ export const PALETTE_PRESETS = Object.freeze({
   palette9: ['#a300d6', '#7d02eb', '#5653fe', '#2983ff', '#00b1f2', '#db00ff', '#b166ff', '#8968ff', '#249dff', '#05f3fc'],
   palette10: ['#9086a6', '#e0c1d2', '#eff0ed', '#9dd4c9', '#75a3ba', '#ca9fd6', '#b5d3e8', '#f2c3a6', '#bae8dd', '#8cb5a5'],
   palette11: ['#20b9cd', '#6ebbfd', '#404041', '#faf233', '#79d5e1', '#a8d6fe', '#8c8c8d', '#fcf785', '#a6e3eb', '#666667'],
-  palette12: ['#4dc7d7', '#8bc9fd', '#b3b3b3', '#666667', '#79d5e1', '#c5e4fe', '#fdfaad', '#a6e3eb', '#fcf785', '#666667'],
+  palette12: ['#4dc7d7', '#8bc9fd', '#b3b3b3', '#666667', '#79d5e1', '#c5e4fe', '#fdfaad', '#a6e3eb', '#fcf785', '#8c8c8d'],
   palette13: ['#20b9cd', '#4dc7d7', '#79d5e1', '#a6e3eb'],
   palette14: ['#6ebbfd', '#8bc9fd', '#a8d6fe', '#c5e4fe'],
   palette15: ['#20b9cd', '#4dc7d7', '#79d5e1', '#a6e3eb', '#6ebbfd', '#8bc9fd', '#a8d6fe', '#c5e4fe'],
