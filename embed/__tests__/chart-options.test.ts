@@ -291,6 +291,60 @@ describe('buildChartOption — every chart type returns a valid option', () => {
     }
   })
 
+  test('palettePreset applies beyond bar: pie, single-series line (+y2), scatter, boxplot', () => {
+    const P13 = ['#20b9cd', '#4dc7d7', '#79d5e1', '#a6e3eb']
+    const theme = { palette: ['#aaaaaa', '#bbbbbb'] }
+    const config = { palettePreset: 'palette13' }
+    const rows = [{ m: 'a', v: 1, w: 4 }, { m: 'b', v: 2, w: 5 }, { m: 'c', v: 3, w: 6 }]
+
+    const pie = buildChartOption({ type: 'pie', table: rows, encoding: { x: 'm', y: 'v' }, theme, config })
+    expect(pie.color).toEqual(P13)
+    const sliceColors = (pie.series as any[])[0].data.map((d: any) => d.itemStyle?.color).filter(Boolean)
+    for (const c of sliceColors) expect(P13).toContain(c)
+
+    const line = buildChartOption({ type: 'line', table: rows, encoding: { x: 'm', y: 'v', y2: 'w' }, theme, config })
+    const [l1, l2] = line.series as any[]
+    expect(l1.lineStyle.color).toBe(P13[0])
+    expect(l1.itemStyle.color).toBe(P13[0])
+    expect(l2.lineStyle.color).toBe(P13[1])
+
+    const area = buildChartOption({ type: 'area', table: rows, encoding: { x: 'm', y: 'v' }, theme, config })
+    expect((area.series as any[])[0].areaStyle.color).toBe(P13[0])
+
+    const scatter = buildChartOption({ type: 'scatter', table: rows, encoding: { x: 'v', y: 'w' }, theme, config })
+    expect((scatter.series as any[])[0].itemStyle.color).toBe(P13[0])
+
+    const box = buildChartOption({ type: 'boxplot', table: rows, encoding: { x: 'm', y: 'v' }, theme, config })
+    expect((box.series as any[])[0].itemStyle.borderColor).toBe(P13[0])
+  })
+
+  test('palettePreset is ignored on waterfall, candlestick, gauge, heatmap and map', () => {
+    const P13 = ['#20b9cd', '#4dc7d7', '#79d5e1', '#a6e3eb']
+    const theme = { palette: ['#aaaaaa', '#bbbbbb', '#cccccc', '#dddddd', '#eeeeee'] }
+    const cases: Array<[string, any[], any, any?]> = [
+      ['waterfall', [{ m: 'a', v: 1 }, { m: 'b', v: -2 }], { x: 'm', y: 'v' }],
+      ['candlestick', [{ d: '1', o: 1, c: 2, l: 0, h: 3 }], { x: 'd', open: 'o', close: 'c', low: 'l', high: 'h' }],
+      ['gauge', [{ v: 72 }], { y: 'v' }, { gaugeStyle: 'ring' }],
+      ['heatmap', [{ x: 'a', y: '1', n: 3 }, { x: 'b', y: '2', n: 7 }], { x: 'x', y: 'y', value: 'n' }],
+      ['heatmap', [{ x: 'a', y: '1', n: 3 }, { x: 'b', y: '2', n: 7 }], { x: 'x', y: 'y', value: 'n' }, { heatColorBy: 'x' }],
+      ['map', [{ p: 'Gauteng', n: 5 }], { name: 'p', value: 'n' }, { map: 'south-africa' }],
+    ]
+    // JSON drops formatter closures, which differ by identity between builds.
+    const json = (o: any) => JSON.stringify(o)
+    for (const [type, table, encoding, extra = {}] of cases) {
+      const config = { ...extra, palettePreset: 'palette13' }
+      const withPreset = buildChartOption({ type, table, encoding, theme, config })
+      const without = buildChartOption({ type, table, encoding, theme, config: extra })
+      expect(json(withPreset), type).toBe(json(without))
+      expect(json(withPreset), type).not.toContain(P13[0])
+      // The render works on a copy: the caller's config keeps its preset.
+      expect(config.palettePreset, type).toBe('palette13')
+    }
+    // Included types still take it.
+    const pie = buildChartOption({ type: 'pie', table: [{ m: 'a', v: 1 }], encoding: { x: 'm', y: 'v' }, theme, config: { palettePreset: 'palette13' } })
+    expect(pie.color).toEqual(P13)
+  })
+
   test('palettePreset is interpreted, not passed through to ECharts', () => {
     const opt = buildChartOption({ type: 'bar', table: [{ m: 'a', v: 1 }], encoding: { x: 'm', y: 'v' }, config: { palettePreset: 'palette1' } })
     expect((opt as any).palettePreset).toBeUndefined()
@@ -982,6 +1036,14 @@ describe('buildChartOption — gauge arc colours', () => {
     expect(gauge({ palette: ['#123456'] }).progress.itemStyle.color).toBe('#123456')
     const ring = gauge({ gaugeStyle: 'ring', palette: ['#123456'] })
     expect(ring.progress.itemStyle.color).toBe('#123456')
+  })
+
+  test('palettePreset is ignored on gauges (needle and ring); custom palette still applies', () => {
+    for (const gaugeStyle of [undefined, 'ring']) {
+      // JSON drops formatter closures, which differ by identity between builds.
+      expect(JSON.stringify(gauge({ gaugeStyle, palettePreset: 'palette16' }))).toBe(JSON.stringify(gauge({ gaugeStyle })))
+      expect(gauge({ gaugeStyle, palettePreset: 'palette16', palette: ['#123456'] }).progress.itemStyle.color).toBe('#123456')
+    }
   })
 
   test('solid arc colour → needle uses a neutral track + coloured fill', () => {

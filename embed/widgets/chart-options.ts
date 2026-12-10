@@ -95,7 +95,7 @@
  */
 
 import { scrubRenderedHtml } from '../../scripts/render/option-scrub.mjs'
-import { presetPalette } from '../../scripts/render/chart-palettes.mjs'
+import { presetPalette, presetConfigFor } from '../../scripts/render/chart-palettes.mjs'
 import { humaniseColumn } from './column-labels.js'
 
 // ---------------------------------------------------------------------------
@@ -1087,12 +1087,13 @@ function buildLine(table, e, config, theme, locale, { area = false } = {}) {
     }
     if (config.stack === 'percent' && area) applyPercentStack(series)
   } else {
+    const linePalette = resolvePalette(config, theme)
     series = [{
       type: 'line', name: humaniseColumn(e.y),
       data: xIsNumeric ? toNumbers(xRaw).map((x, i) => [x, yVals[i]]) : yVals,
       smooth, sampling, showSymbol: n <= 60,
-      itemStyle: { color: theme.palette[0] }, lineStyle: { color: theme.palette[0] },
-      areaStyle: area ? { color: theme.palette[0], opacity } : undefined,
+      itemStyle: { color: linePalette[0] }, lineStyle: { color: linePalette[0] },
+      areaStyle: area ? { color: linePalette[0], opacity } : undefined,
     }]
     if (hasY2) {
       const y2Vals = toNumbers(table.col(e.y2) || [])
@@ -1100,7 +1101,7 @@ function buildLine(table, e, config, theme, locale, { area = false } = {}) {
         type: 'line', name: humaniseColumn(e.y2), yAxisIndex: 1,
         data: xIsNumeric ? toNumbers(xRaw).map((x, i) => [x, y2Vals[i]]) : y2Vals,
         smooth, showSymbol: n <= 60,
-        itemStyle: { color: theme.palette[1] }, lineStyle: { color: theme.palette[1] },
+        itemStyle: { color: linePalette[1 % linePalette.length] }, lineStyle: { color: linePalette[1 % linePalette.length] },
       })
     }
   }
@@ -1248,7 +1249,7 @@ function buildScatter(table, e, config, theme, locale, { bubble = false } = {}) 
       type: 'scatter',
       data,
       symbolSize: sizeScale ? ((val) => sizeScale(val[2] ?? 1)) : (large ? 4 : 8),
-      itemStyle: { color: theme.palette[0], opacity: 0.8 },
+      itemStyle: { color: resolvePalette(config, theme)[0], opacity: 0.8 },
       large, largeThreshold: 2000, sampling,
     }]
   }
@@ -1794,7 +1795,7 @@ function buildBoxplot(table, e, config, theme, locale) {
     xAxis, yAxis,
     series: [{
       type: 'boxplot', data: boxData,
-      itemStyle: { color: 'rgba(99,102,241,0.25)', borderColor: theme.palette[0] },
+      itemStyle: { color: 'rgba(99,102,241,0.25)', borderColor: resolvePalette(config, theme)[0] },
     }],
   }
 }
@@ -2014,7 +2015,7 @@ function buildGauge(table, e, config, theme, locale, { displayValue = undefined,
   // default would keep the other variant's value. The widget's replaceKey
   // also splits gauge:needle / gauge:ring — this is the second layer.
   if (config.gaugeStyle === 'ring') {
-    const ringColor = solid || (config.palette && config.palette[0]) || theme.palette[0]
+    const ringColor = solid || resolvePalette(config, theme)[0]
     return {
       ...baseFrame(config, theme, locale, { trigger: 'item', noGrid: true }),
       series: [{
@@ -2129,7 +2130,7 @@ function buildFan(table, e, config, theme, locale) {
     yAxis.nameGap = estimateValueAxisNameGap([...mid, ...(lower || []), ...(upper || [])], yAxis)
   }
 
-  const accent = theme.palette[0]
+  const accent = resolvePalette(config, theme)[0]
   const series = []
   if (lower && upper) {
     // Band drawn as a transparent baseline (lower) + stacked area (upper-lower).
@@ -2259,13 +2260,14 @@ function stripInterpretedKeys(config) {
 export function buildChartOption({ type, table, encoding, config, theme, gaugeDisplayValue, gaugeTweening }: { type?: string; table?: any; encoding?: any; config?: any; theme?: any; gaugeDisplayValue?: number; gaugeTweening?: boolean } = {}) {
   const view = tableView(table)
   const th = resolveTheme(theme)
-  const cfg = config || {}
+  const t = (type || 'scatter').toLowerCase()
+  // Excluded types build from a copy without palettePreset (chart-palettes.mjs).
+  const cfg = presetConfigFor(t, config || {})
   const locale = cfg.locale
 
   if (!view || !view.numRows) return emptyOption(th)
 
   const e = resolveEncoding(view, encoding)
-  const t = (type || 'scatter').toLowerCase()
 
   let option
   switch (t) {
