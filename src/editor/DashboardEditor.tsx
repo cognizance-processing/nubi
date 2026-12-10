@@ -3448,6 +3448,8 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
   const [rightCollapsed, setRightCollapsed] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 1024
   )
+  // Desktop (lg+) right-panel width; lives here so it survives collapse/expand.
+  const { width: rightPanelWidth, startDrag: startRightPanelResize, resetWidth: resetRightPanelWidth } = useResizablePanelWidth()
   // Mobile/tablet sheet state: which sheet is open (null = closed)
   // 'palette' | 'config' | 'chat' | 'board' | null
   const [mobileSheet, setMobileSheet] = useState(null)
@@ -5177,21 +5179,33 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
           </ThemeModeProvider>
 
           {/* ── Right sidebar ──
-              Desktop (lg+): always-visible 320px panel.
-              Tablet (md–lg): slide-over drawer (fixed, z-30), toggled by the top-bar buttons.
+              Desktop (lg+): in-flow panel, resizable from its left edge (default 320px).
+              Tablet (md–lg): slide-over drawer (fixed, z-30, 320px), toggled by the top-bar buttons.
               Mobile (<md): hidden — uses the bottom sheet instead. */}
           {!rightCollapsed && (
             <aside
               className={[
                 'border-l border-border bg-surface flex flex-col overflow-hidden',
                 'hidden md:flex',
-                'lg:static lg:w-80 lg:shrink-0',
+                'lg:relative lg:w-[var(--rp-w)] lg:max-w-[50vw] lg:shrink-0',
                 'md:fixed md:inset-y-0 md:right-0 md:z-30 md:w-80 md:shadow-pop',
                 'lg:shadow-none',
               ].join(' ')}
+              style={{ '--rp-w': `${rightPanelWidth}px` } as React.CSSProperties}
               aria-label={RIGHT_PANEL_TITLES[rightPanel] ?? 'Configure'}
               data-testid="editor-right-panel"
             >
+              {/* Desktop-only drag handle on the left border */}
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize side panel"
+                onMouseDown={startRightPanelResize}
+                onDoubleClick={resetRightPanelWidth}
+                title="Drag to resize · double-click to reset"
+                className="hidden lg:block absolute inset-y-0 left-0 w-1.5 z-10 cursor-col-resize hover:bg-accent-soft active:bg-accent transition-colors"
+                data-testid="editor-right-panel-resize-handle"
+              />
               {/* Panel header */}
               <div className="nbc-panel-head">
                 <span className="nbc-label">
