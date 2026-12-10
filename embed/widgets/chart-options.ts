@@ -96,6 +96,7 @@
 
 import { scrubRenderedHtml } from '../../scripts/render/option-scrub.mjs'
 import { presetPalette, presetConfigFor } from '../../scripts/render/chart-palettes.mjs'
+import { safePalette, hexWithAlpha } from '../../scripts/render/colors.mjs'
 import { humaniseColumn } from './column-labels.js'
 
 // ---------------------------------------------------------------------------
@@ -354,7 +355,10 @@ function resolveTheme(theme) {
 }
 
 function resolvePalette(config, theme) {
-  if (Array.isArray(config.palette) && config.palette.length) return config.palette
+  // Same order as echarts-ssr.mjs: valid custom colours, then preset. A custom
+  // array with no valid colour (or empty) does not block the preset.
+  const custom = safePalette(config.palette, null)
+  if (custom) return custom
   const preset = presetPalette(config)
   if (preset) return preset
   if (typeof config.palette === 'string' && theme[config.palette]) return [theme[config.palette]]
@@ -1097,11 +1101,13 @@ function buildLine(table, e, config, theme, locale, { area = false } = {}) {
     }]
     if (hasY2) {
       const y2Vals = toNumbers(table.col(e.y2) || [])
+      // A one-colour palette would paint Y2 like Y: fall back to the theme's 2nd.
+      const y2Color = linePalette.length > 1 ? linePalette[1] : theme.palette[1]
       series.push({
         type: 'line', name: humaniseColumn(e.y2), yAxisIndex: 1,
         data: xIsNumeric ? toNumbers(xRaw).map((x, i) => [x, y2Vals[i]]) : y2Vals,
         smooth, showSymbol: n <= 60,
-        itemStyle: { color: linePalette[1 % linePalette.length] }, lineStyle: { color: linePalette[1 % linePalette.length] },
+        itemStyle: { color: y2Color }, lineStyle: { color: y2Color },
       })
     }
   }
@@ -1795,9 +1801,14 @@ function buildBoxplot(table, e, config, theme, locale) {
     xAxis, yAxis,
     series: [{
       type: 'boxplot', data: boxData,
-      itemStyle: { color: 'rgba(99,102,241,0.25)', borderColor: resolvePalette(config, theme)[0] },
+      itemStyle: boxplotItemStyle(resolvePalette(config, theme)[0]),
     }],
   }
+}
+
+// Matches buildBoxplot in echarts-ssr.mjs: palette[0] border, 25% tint fill.
+function boxplotItemStyle(color) {
+  return { color: hexWithAlpha(color, 0.25, 'rgba(99,102,241,0.25)'), borderColor: color }
 }
 
 function fiveNumberSummary(arr) {

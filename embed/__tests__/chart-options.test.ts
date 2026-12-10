@@ -318,6 +318,35 @@ describe('buildChartOption — every chart type returns a valid option', () => {
     expect((box.series as any[])[0].itemStyle.borderColor).toBe(P13[0])
   })
 
+  test('dual-axis line/area with a one-colour custom palette: Y2 falls back to theme.palette[1]', () => {
+    const theme = { palette: ['#aaaaaa', '#bbbbbb'] }
+    const rows = [{ m: 'a', v: 1, w: 4 }, { m: 'b', v: 2, w: 5 }]
+    for (const type of ['line', 'area']) {
+      const opt = buildChartOption({ type, table: rows, encoding: { x: 'm', y: 'v', y2: 'w' }, theme, config: { palette: ['#ff0000'] } })
+      const [y, y2] = opt.series as any[]
+      expect(y.lineStyle.color, type).toBe('#ff0000')
+      expect(y2.lineStyle.color, type).toBe('#bbbbbb')
+      expect(y2.itemStyle.color, type).toBe('#bbbbbb')
+    }
+  })
+
+  test('custom palette with no valid colour (or empty) does not block palettePreset', () => {
+    const P4 = ['#3f51b5', '#2196f3', '#4caf50', '#ffc107', '#ff5722', '#9c27b0', '#ff9800', '#e91e63', '#009688', '#ffeb3b']
+    const base = { type: 'bar', table: [{ m: 'a', v: 1 }], encoding: { x: 'm', y: 'v' } }
+    for (const palette of [['url(x)'], []]) {
+      expect(buildChartOption({ ...base, config: { palette, palettePreset: 'palette4' } }).color).toEqual(P4)
+    }
+    // Valid entries survive, junk ones are dropped.
+    expect(buildChartOption({ ...base, config: { palette: ['url(x)', '#123456'], palettePreset: 'palette4' } }).color).toEqual(['#123456'])
+  })
+
+  test('boxplot fill is a 25% tint of palette[0] (matches echarts-ssr)', () => {
+    const rows = [{ m: 'a', v: 1 }, { m: 'a', v: 3 }]
+    const style = (config) => (buildChartOption({ type: 'boxplot', table: rows, encoding: { x: 'm', y: 'v' }, config }).series as any[])[0].itemStyle
+    expect(style({ palettePreset: 'palette16' })).toEqual({ color: 'rgba(250,242,51,0.25)', borderColor: '#faf233' })
+    expect(style({ palette: ['red'] })).toEqual({ color: 'rgba(99,102,241,0.25)', borderColor: 'red' })
+  })
+
   test('palettePreset is ignored on waterfall, candlestick, gauge, heatmap and map', () => {
     const P13 = ['#20b9cd', '#4dc7d7', '#79d5e1', '#a6e3eb']
     const theme = { palette: ['#aaaaaa', '#bbbbbb', '#cccccc', '#dddddd', '#eeeeee'] }
