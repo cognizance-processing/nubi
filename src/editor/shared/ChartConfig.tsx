@@ -32,6 +32,7 @@ import { parseNumberInput } from './numberInput.js'
 import { registeredMaps, mapLabel, mapCategory } from '../../lib/maps.js'
 import { DEFAULT_PALETTE, GAUGE_ARC_START, GAUGE_ARC_END } from '../../lib/chartOptionShared.js'
 import { PALETTE_PRESET_OPTIONS, PRESET_EXCLUDED_CHART_TYPES } from '../../../scripts/render/chart-palettes.mjs'
+import { safePalette } from '../../../scripts/render/colors.mjs'
 
 // Chart types that use an x/y cartesian axis system (show axis config +
 // reference lines). Combo is cartesian too — buildCombo() honours axes and
@@ -117,9 +118,11 @@ export function ChartConfig({ widget, onChange }) {
   const wProps = widget.props ?? {}
   const baseType = widget.chart_type || 'bar'
   // Solid arc fallback matches resolvePalette(config, theme)[0] in chart-options.ts.
-  const gaugeDefaultArcColor = (Array.isArray(cfg.palette) && cfg.palette[0]) || DEFAULT_PALETTE[0]
+  // Invalid custom colours are dropped there too (safePalette), so skip them here.
+  const gaugeDefaultArcColor = safePalette(cfg.palette, null)?.[0] || DEFAULT_PALETTE[0]
   // Types whose colours carry meaning ignore presets (see chart-palettes.mjs).
-  const usesPalettePreset = !PRESET_EXCLUDED_CHART_TYPES.includes(baseType)
+  // Renderers lowercase the type before presetConfigFor; match that here.
+  const usesPalettePreset = !PRESET_EXCLUDED_CHART_TYPES.includes(String(baseType).toLowerCase())
 
   // Chart types that fit this query's actual result — only chart shapes here,
   // since this panel configures a chart widget (a KPI/table nomination would
