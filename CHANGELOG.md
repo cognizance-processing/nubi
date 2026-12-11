@@ -14,6 +14,21 @@ Conventions:
 
 ### Added
 
+- **Chart palette presets.** Charts get a **Theme palette** dropdown (Display
+  section): **App theme** (unchanged default) or **Palette 1** to **Palette 16**,
+  stored as `config.palettePreset`. A custom palette with at least one valid
+  colour still wins, then the preset, then the app theme. It applies to every chart that draws from the
+  series palette (bar, pie, line, scatter and so on), and the setting is kept
+  when you switch chart type. Five types have no dropdown and ignore a saved
+  preset, where it would only partly apply: waterfall and candlestick (up/down
+  colours mean gain/loss), gauge (own arc colours and theme bands), heatmap
+  (value colour ramp) and map (two-colour low/high scale).
+  Server-rendered exports use the same preset and custom colours, and now honour
+  **Colour by category** on single-series bars. With **App theme**, PDF and
+  thumbnail colours may still differ slightly from the app, as before. Box
+  plots now fill with a light tint of the first palette colour in both the app
+  and exports. Some presets include very light colours (for example in
+  Palettes 1, 7 and 10) that show up poorly on light backgrounds and in exports.
 - **Donut hole size.** Donut charts get a **Hole size** slider (Display section)
   stored as `config.donutHolePercent`: the hole's diameter as a percentage of the
   ring, 0 to 95, on the same scale as ApexCharts `plotOptions.pie.donut.size`.
@@ -152,6 +167,13 @@ Conventions:
 
 ### Changed
 
+- **Custom palette on single-series charts.** In the app, single-series bar,
+  line/area, scatter/bubble, boxplot and fan charts, and the ring gauge, now draw
+  in a widget's own **Custom palette** (first colour) instead of always using
+  the theme accent. Server-rendered exports already did this, so a saved widget
+  with a custom palette can change colour in the app to match its export.
+- **Export and thumbnail cache.** Stored renders now also refresh when the
+  palette presets or the renderer's colour helpers change.
 - **SMTP certificates are verified.** Outbound email (reports, invoices, password
   resets) now checks the mail server's TLS certificate. For a relay with a
   self-signed certificate set `SMTP_TLS_VERIFY=false`.
@@ -171,6 +193,20 @@ Conventions:
 
 ### Fixed
 
+- **Dual-axis line/area with one custom colour.** When `config.palette` has a
+  single entry, the second Y-axis series no longer reuses that colour; it uses
+  the theme's second series colour so Y and Y2 stay distinct.
+- **Invalid custom palette in the live app.** Values in **Custom palette** that
+  are not safe colours no longer block a **Theme palette** preset in the
+  dashboard (matching export behaviour).
+- **Server-side render entry.** The SSR script now still runs when the repo is
+  reached through a symlinked or junctioned path, instead of exiting with no
+  output (blank exports and thumbnails).
+- **Horizontal bar charts export horizontally.** A bar chart with
+  **Orientation: horizontal** drew vertical bars in PDF/SVG exports and
+  thumbnails; it now matches the dashboard (categories down the side), for
+  plain, colour-by-category and grouped bars. Legacy `hbar` widgets render
+  through the same path and now honour `encoding.color` too.
 - **Donut/pie centre label now sits in the middle of the ring** (it was slightly
   high, by an amount that varied with tile height). It stays centred at any hole size.
 - **Invite Copy link after refresh.** Settings → Members → **Copy link** now

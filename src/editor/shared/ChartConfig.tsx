@@ -31,6 +31,8 @@ import { titleText, withTitleText } from './titleValue.js'
 import { parseNumberInput } from './numberInput.js'
 import { registeredMaps, mapLabel, mapCategory } from '../../lib/maps.js'
 import { DEFAULT_PALETTE, GAUGE_ARC_START, GAUGE_ARC_END } from '../../lib/chartOptionShared.js'
+import { PALETTE_PRESET_OPTIONS, PRESET_EXCLUDED_CHART_TYPES } from '../../../scripts/render/chart-palettes.mjs'
+import { safePalette } from '../../../scripts/render/colors.mjs'
 
 // Chart types that use an x/y cartesian axis system (show axis config +
 // reference lines). Combo is cartesian too — buildCombo() honours axes and
@@ -116,7 +118,11 @@ export function ChartConfig({ widget, onChange }) {
   const wProps = widget.props ?? {}
   const baseType = widget.chart_type || 'bar'
   // Solid arc fallback matches resolvePalette(config, theme)[0] in chart-options.ts.
-  const gaugeDefaultArcColor = (Array.isArray(cfg.palette) && cfg.palette[0]) || DEFAULT_PALETTE[0]
+  // Invalid custom colours are dropped there too (safePalette), so skip them here.
+  const gaugeDefaultArcColor = safePalette(cfg.palette, null)?.[0] || DEFAULT_PALETTE[0]
+  // Types whose colours carry meaning ignore presets (see chart-palettes.mjs).
+  // Renderers lowercase the type before presetConfigFor; match that here.
+  const usesPalettePreset = !PRESET_EXCLUDED_CHART_TYPES.includes(String(baseType).toLowerCase())
 
   // Chart types that fit this query's actual result — only chart shapes here,
   // since this panel configures a chart widget (a KPI/table nomination would
@@ -702,6 +708,30 @@ export function ChartConfig({ widget, onChange }) {
           />
         )}
 
+        {/* Theme palette preset (every chart drawing from the series palette).
+            Picking a preset clears the custom palette, which would otherwise win. */}
+        {usesPalettePreset && (
+          <div>
+            <FieldLabel>Theme palette</FieldLabel>
+            <select
+              className={selectCls}
+              value={cfg.palettePreset || 'app'}
+              onChange={e => {
+                const v = e.target.value
+                if (v === 'app') { setConfig('palettePreset', undefined); return }
+                onChange({ ...widget, config: { ...cfg, palettePreset: v, palette: undefined } })
+              }}
+            >
+              <optgroup label="Nubi">
+                <option value="app">App theme</option>
+              </optgroup>
+              <optgroup label="Presets">
+                {PALETTE_PRESET_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+              </optgroup>
+            </select>
+          </div>
+        )}
+
         {/* Custom palette */}
         <div>
           <FieldLabel>Custom palette (comma-separated hex)</FieldLabel>
@@ -717,6 +747,9 @@ export function ChartConfig({ widget, onChange }) {
               setConfig('palette', colors.length ? colors : undefined)
             }}
           />
+          {usesPalettePreset && (
+            <p className="text-[10px] text-muted/70 mt-1">Overrides the theme palette when set.</p>
+          )}
         </div>
 
         {/* Chart title */}

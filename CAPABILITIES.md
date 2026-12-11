@@ -12,7 +12,7 @@ of carrying redundant local shims.
   and a matching entry is added to [CHANGELOG.md](./CHANGELOG.md). See
   [Keeping these current](#keeping-these-current).
 
-_Last reviewed: 2026-07-01 · branch `docs/full-coverage`._
+_Last reviewed: 2026-12-10 · branch `feat/chart-palette-presets`._
 
 ---
 
@@ -211,6 +211,18 @@ contract applies to the Cloud product, not just the embeddable core.
 | **LLM token-passthrough billing** — real-time per-call wallet charge (cost + `NUBI_TOKEN_MARKUP_PCT`) for AI tokens beyond the tier's free monthly allowance; replaces the flat per-call `ai_calls` overage rate | ✅ | `app/ee/billing/token_billing.py`; `app.features.meter_ai_usage` hook; `TierLimits.max_ai_tokens_per_month` | [ai-and-mcp § Token-passthrough billing](docs/ai-and-mcp.md#token-passthrough-billing-ee) |
 | **BYO AI provider keys** (paid tiers only) — AES-256-GCM encrypted, org calls route through the org's own vendor key and are never wallet-charged | ✅ | `POST`/`DELETE /ai/keys`; `GET /ai/providers`; `app/ee/billing/org_ai_keys.py` | [ai-and-mcp § Token-passthrough billing](docs/ai-and-mcp.md#token-passthrough-billing-ee) |
 | Internal tier resolution for Cloud environments (`NUBI_LICENSE_KEY` → Free/Pro/Enterprise; set only by Nubi's own infra, not a customer-facing license) | ✅ | `app.ee.licensing.license.get_license()` | [open-core § NUBI_LICENSE_KEY resolution](docs/open-core.md#nubi_license_key-resolution) |
+
+---
+
+## L. Dashboards & charts (editor + static export)
+
+| Capability | Status | Contract | Docs |
+|---|---|---|---|
+| **Chart palette presets** — **App theme** or **Palette 1–16** (`config.palettePreset`); a custom palette with at least one valid colour wins, then the preset, then the app theme; preset is kept when switching chart type and is **ignored** (no dropdown) on waterfall, candlestick, gauge, heatmap, and map | ✅ | `DashboardSpec` chart widgets; editor **Configure → Display**; live app + `scripts/render/echarts-ssr.mjs` exports share the same resolution | [dashboards § Display options](docs/dashboards.md#display-options-all-chart-types) |
+| **Donut hole size** — ring hole as % of outer diameter (`config.donutHolePercent`, 0–95) | ✅ | chart widget `config`; static SVG/PDF export | [dashboards § Donut](docs/dashboards.md#chart-types-in-depth) |
+
+> Some preset swatches are very light and can be hard to see on light dashboard
+> tiles and white export backgrounds; see [dashboards](docs/dashboards.md).
 
 ---
 

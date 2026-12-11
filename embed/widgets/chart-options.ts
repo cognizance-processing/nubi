@@ -38,6 +38,7 @@
  *   legend:    boolean | { show, position: 'top'|'bottom'|'left'|'right', ... },
  *   tooltip:   boolean | { ...echarts tooltip, valueFormat: FormatSpec },
  *   palette:   string[] | string,        // custom colors; string -> theme token key
+ *   palettePreset: string,               // 'palette1'…'palette16' (custom palette wins)
  *   stack:     boolean | 'normal' | 'percent',   // bar/area/combo-bar stacking (percent = 100%)
  *   orientation: 'vertical' | 'horizontal',
  *   smooth:    boolean,                   // line/area/fan
@@ -94,6 +95,8 @@
  */
 
 import { scrubRenderedHtml } from '../../scripts/render/option-scrub.mjs'
+import { presetPalette, presetConfigFor } from '../../scripts/render/chart-palettes.mjs'
+import { safePalette, hexWithAlpha } from '../../scripts/render/colors.mjs'
 import { humaniseColumn } from './column-labels.js'
 
 // ---------------------------------------------------------------------------
@@ -352,7 +355,12 @@ function resolveTheme(theme) {
 }
 
 function resolvePalette(config, theme) {
-  if (Array.isArray(config.palette) && config.palette.length) return config.palette
+  // Same order as echarts-ssr.mjs: valid custom colours, then preset. A custom
+  // array with no valid colour (or empty) does not block the preset.
+  const custom = safePalette(config.palette, null)
+  if (custom) return custom
+  const preset = presetPalette(config)
+  if (preset) return preset
   if (typeof config.palette === 'string' && theme[config.palette]) return [theme[config.palette]]
   return theme.palette
 }
@@ -976,16 +984,17 @@ function buildBar(table, e, config, theme, locale) {
     // a single categorical breakdown, e.g. "revenue by product"). Otherwise all
     // bars share palette[0]. Generic — any single-series bar/hbar can opt in.
     const radius = horizontal ? [0, 2, 2, 0] : [2, 2, 0, 0]
+    const palette = resolvePalette(config, theme)
     if (config.colorByPoint) {
       series = [{
         type: 'bar', name: humaniseColumn(e.y), barMaxWidth: config.barMaxWidth === undefined ? 40 : config.barMaxWidth ?? undefined,
-        data: vals.map((v, i) => ({ value: v, itemStyle: { color: theme.palette[i % theme.palette.length], borderRadius: radius } })),
+        data: vals.map((v, i) => ({ value: v, itemStyle: { color: palette[i % palette.length], borderRadius: radius } })),
       }]
     } else {
       series = [{
         type: 'bar', name: humaniseColumn(e.y), data: vals,
         barMaxWidth: config.barMaxWidth === undefined ? 40 : config.barMaxWidth ?? undefined,
-        itemStyle: { color: theme.palette[0], borderRadius: radius },
+        itemStyle: { color: palette[0], borderRadius: radius },
       }]
     }
   }
@@ -1082,20 +1091,23 @@ function buildLine(table, e, config, theme, locale, { area = false } = {}) {
     }
     if (config.stack === 'percent' && area) applyPercentStack(series)
   } else {
+    const linePalette = resolvePalette(config, theme)
     series = [{
       type: 'line', name: humaniseColumn(e.y),
       data: xIsNumeric ? toNumbers(xRaw).map((x, i) => [x, yVals[i]]) : yVals,
       smooth, sampling, showSymbol: n <= 60,
-      itemStyle: { color: theme.palette[0] }, lineStyle: { color: theme.palette[0] },
-      areaStyle: area ? { color: theme.palette[0], opacity } : undefined,
+      itemStyle: { color: linePalette[0] }, lineStyle: { color: linePalette[0] },
+      areaStyle: area ? { color: linePalette[0], opacity } : undefined,
     }]
     if (hasY2) {
       const y2Vals = toNumbers(table.col(e.y2) || [])
+      // A one-colour palette would paint Y2 like Y: fall back to the theme's 2nd.
+      const y2Color = linePalette.length > 1 ? linePalette[1] : theme.palette[1]
       series.push({
         type: 'line', name: humaniseColumn(e.y2), yAxisIndex: 1,
         data: xIsNumeric ? toNumbers(xRaw).map((x, i) => [x, y2Vals[i]]) : y2Vals,
         smooth, showSymbol: n <= 60,
-        itemStyle: { color: theme.palette[1] }, lineStyle: { color: theme.palette[1] },
+        itemStyle: { color: y2Color }, lineStyle: { color: y2Color },
       })
     }
   }
@@ -1243,7 +1255,7 @@ function buildScatter(table, e, config, theme, locale, { bubble = false } = {}) 
       type: 'scatter',
       data,
       symbolSize: sizeScale ? ((val) => sizeScale(val[2] ?? 1)) : (large ? 4 : 8),
-      itemStyle: { color: theme.palette[0], opacity: 0.8 },
+      itemStyle: { color: resolvePalette(config, theme)[0], opacity: 0.8 },
       large, largeThreshold: 2000, sampling,
     }]
   }
@@ -1789,9 +1801,14 @@ function buildBoxplot(table, e, config, theme, locale) {
     xAxis, yAxis,
     series: [{
       type: 'boxplot', data: boxData,
-      itemStyle: { color: 'rgba(99,102,241,0.25)', borderColor: theme.palette[0] },
+      itemStyle: boxplotItemStyle(resolvePalette(config, theme)[0]),
     }],
   }
+}
+
+// Matches buildBoxplot in echarts-ssr.mjs: palette[0] border, 25% tint fill.
+function boxplotItemStyle(color) {
+  return { color: hexWithAlpha(color, 0.25, 'rgba(99,102,241,0.25)'), borderColor: color }
 }
 
 function fiveNumberSummary(arr) {
@@ -2009,7 +2026,7 @@ function buildGauge(table, e, config, theme, locale, { displayValue = undefined,
   // default would keep the other variant's value. The widget's replaceKey
   // also splits gauge:needle / gauge:ring — this is the second layer.
   if (config.gaugeStyle === 'ring') {
-    const ringColor = solid || (config.palette && config.palette[0]) || theme.palette[0]
+    const ringColor = solid || resolvePalette(config, theme)[0]
     return {
       ...baseFrame(config, theme, locale, { trigger: 'item', noGrid: true }),
       series: [{
@@ -2124,7 +2141,7 @@ function buildFan(table, e, config, theme, locale) {
     yAxis.nameGap = estimateValueAxisNameGap([...mid, ...(lower || []), ...(upper || [])], yAxis)
   }
 
-  const accent = theme.palette[0]
+  const accent = resolvePalette(config, theme)[0]
   const series = []
   if (lower && upper) {
     // Band drawn as a transparent baseline (lower) + stacked area (upper-lower).
@@ -2212,7 +2229,7 @@ function emptyOption(theme) {
 // Keys we interpret ourselves — everything else in config is treated as a raw
 // ECharts passthrough that deep-merges (and wins) over our computed option.
 const INTERPRETED_KEYS = new Set([
-  'title', 'subtitle', 'legend', 'tooltip', 'palette', 'heatColors', 'heatColorBy', 'heatGap', 'heatGapColor', 'yInverse', 'xLabelRotate', 'stack', 'orientation',
+  'title', 'subtitle', 'legend', 'tooltip', 'palette', 'palettePreset', 'heatColors', 'heatColorBy', 'heatGap', 'heatGapColor', 'yInverse', 'xLabelRotate', 'stack', 'orientation',
   // map-only: the geometry name and the choropleth end-stops. Without these
   // here they fall through to the raw-ECharts passthrough and land as unknown
   // top-level option keys.
@@ -2254,13 +2271,14 @@ function stripInterpretedKeys(config) {
 export function buildChartOption({ type, table, encoding, config, theme, gaugeDisplayValue, gaugeTweening }: { type?: string; table?: any; encoding?: any; config?: any; theme?: any; gaugeDisplayValue?: number; gaugeTweening?: boolean } = {}) {
   const view = tableView(table)
   const th = resolveTheme(theme)
-  const cfg = config || {}
+  const t = (type || 'scatter').toLowerCase()
+  // Excluded types build from a copy without palettePreset (chart-palettes.mjs).
+  const cfg = presetConfigFor(t, config || {})
   const locale = cfg.locale
 
   if (!view || !view.numRows) return emptyOption(th)
 
   const e = resolveEncoding(view, encoding)
-  const t = (type || 'scatter').toLowerCase()
 
   let option
   switch (t) {

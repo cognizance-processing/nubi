@@ -68,8 +68,9 @@ const require = createRequire(import.meta.url)
 // own) because it will walk up to the real repo root where node_modules lives.
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, resolve } from 'path'
-import { existsSync, readFileSync } from 'fs'
-import { safeColor, safePalette } from './colors.mjs'
+import { existsSync, readFileSync, realpathSync } from 'fs'
+import { safeColor, safePalette, hexWithAlpha } from './colors.mjs'
+import { presetPalette, presetConfigFor } from './chart-palettes.mjs'
 import { scrubRenderedHtml } from './option-scrub.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -202,12 +203,13 @@ function isNumericCol(arr) {
 
 /**
  * Resolve the colour list a chart should draw with: a widget's own
- * `config.palette` if the author set one, else the generic default.
+ * `config.palette` if the author set one, else a named `config.palettePreset`
+ * (chart-palettes.mjs), else the generic default.
  * Mirrors `resolvePalette` in embed/widgets/chart-options.js.
  */
 function resolvePalette(config) {
   // Colours end up in SVG attributes: keep only plain colour values.
-  return safePalette(config && config.palette, PALETTE)
+  return safePalette(config && config.palette, null) || presetPalette(config) || PALETTE
 }
 
 /**
@@ -258,7 +260,26 @@ function baseAxesOption(xData, isDark = false) {
   }
 }
 
+/**
+ * baseAxesOption with the axes swapped for horizontal bars: value on x,
+ * category on y, and a wider left margin for the category labels.
+ */
+function horizontalAxesOption(catData, isDark = false) {
+  return {
+    ...baseAxesOption(catData, isDark),
+    grid: { left: 80, right: 24, top: 24, bottom: 36, containLabel: false },
+    xAxis: { type: 'value', axisLabel: { fontSize: 11 } },
+    yAxis: { type: 'category', data: catData, axisLabel: { fontSize: 11 } },
+  }
+}
+
+/**
+ * Bar chart, vertical or (config.orientation === 'horizontal') horizontal.
+ * Mirrors buildBar in chart-options.js: the series are the same either way and
+ * only the axes swap, category on y and value on x when horizontal.
+ */
 function buildBar(colMap, xCol, yCol, colorCol, config = {}) {
+  const axesOption = config.orientation === 'horizontal' ? horizontalAxesOption : baseAxesOption
   const xData = toStrings(colMap[xCol] || [])
   const yData = toNumbers(colMap[yCol] || [])
   if (!xData.length) return emptyOption()
@@ -278,12 +299,12 @@ function buildBar(colMap, xCol, yCol, colorCol, config = {}) {
         itemStyle: { color: palette[i % palette.length] },
       }
     })
-    return { ...baseAxesOption(allCats), color: palette, series }
+    return { ...axesOption(allCats), color: palette, series }
   }
   return {
-    ...baseAxesOption(xData),
+    ...axesOption(xData),
     color: palette,
-    series: [{ type: 'bar', data: yData, itemStyle: { color: palette[0] } }],
+    series: [{ type: 'bar', data: colorByPoint(yData, palette, config), itemStyle: { color: palette[0] } }],
   }
 }
 
@@ -614,10 +635,15 @@ function buildBoxplot(colMap, xCol, yCol, config = {}) {
     const q = (p) => arr[Math.min(arr.length - 1, Math.max(0, Math.round((arr.length - 1) * p)))]
     return [arr[0], q(0.25), q(0.5), q(0.75), arr[arr.length - 1]]
   })
+  const palette = resolvePalette(config)
   return {
     ...baseAxesOption(names),
-    color: resolvePalette(config),
-    series: [{ type: 'boxplot', data: boxes }],
+    color: palette,
+    // Matches the live builder (chart-options.ts): palette[0] border, 25% tint fill.
+    series: [{
+      type: 'boxplot', data: boxes,
+      itemStyle: { color: hexWithAlpha(palette[0], 0.25, 'rgba(99,102,241,0.25)'), borderColor: palette[0] },
+    }],
   }
 }
 
@@ -665,21 +691,18 @@ function buildFan(colMap, enc, config = {}) {
   return { ...baseAxesOption(xs), color: palette, series }
 }
 
-function buildHBar(colMap, xCol, yCol, config = {}) {
-  const catData = toStrings(colMap[xCol] || [])
-  const valData = toNumbers(colMap[yCol] || [])
-  if (!catData.length) return emptyOption()
-  const palette = resolvePalette(config)
-  return {
-    color: palette,
-    backgroundColor: 'transparent',
-    animation: false,
-    grid: { left: 80, right: 24, top: 24, bottom: 36, containLabel: false },
-    xAxis: { type: 'value', axisLabel: { fontSize: 11 } },
-    yAxis: { type: 'category', data: catData, axisLabel: { fontSize: 11 } },
-    tooltip: { show: false },
-    series: [{ type: 'bar', data: valData, itemStyle: { color: palette[0] } }],
-  }
+/** Legacy chart_type 'hbar': a horizontal bar, through the same path as 'bar'. */
+function buildHBar(colMap, xCol, yCol, colorCol, config = {}) {
+  return buildBar(colMap, xCol, yCol, colorCol, { ...config, orientation: 'horizontal' })
+}
+
+/**
+ * Single-series bar data, one palette colour per bar when
+ * `config.colorByPoint` is set (mirrors buildBar in chart-options.js).
+ */
+function colorByPoint(values, palette, config) {
+  if (!config || !config.colorByPoint) return values
+  return values.map((v, i) => ({ value: v, itemStyle: { color: palette[i % palette.length] } }))
 }
 
 /**
@@ -941,11 +964,12 @@ function buildGauge(colMap, valueCol, props = {}, config = {}) {
  * @param {object} colMap   – Column data as { colName: any[] }.
  * @returns {object}        – ECharts option object.
  */
-function buildChartOption(widget, colMap) {
+export function buildChartOption(widget, colMap) {
   const chartType = (widget.chart_type || 'bar').toLowerCase()
   const enc = widget.encoding || {}
   const props = widget.props || {}
-  const config = widget.config || {}
+  // Excluded types build from a copy without palettePreset (chart-palettes.mjs).
+  const config = presetConfigFor(chartType, widget.config || {})
   const xCol = enc.x || ''
   const yCol = enc.y || ''
   const colorCol = enc.color || ''
@@ -978,7 +1002,7 @@ function buildChartOption(widget, colMap) {
     // has none on disk we still fall through to the placeholder rather than
     // draw some other chart in its place.
     case 'map':         option = ensureMapRegistered(config.map) ? buildMap(colMap, enc, config) : null; break
-    case 'hbar':    option = buildHBar(colMap, xCol, yCol, config); break
+    case 'hbar':    option = buildHBar(colMap, xCol, yCol, colorCol, config); break
     case 'gauge':   option = buildGauge(colMap, enc.value || yCol, props, config); break
     case 'combo':   option = buildCombo(colMap, enc, config); break
     default:        option = buildBar(colMap, xCol, yCol, colorCol, config)
@@ -1887,7 +1911,18 @@ async function main() {
   process.stdout.write(JSON.stringify({ widgets: results }) + '\n')
 }
 
-main().catch(err => {
-  process.stderr.write(`[echarts-ssr] fatal: ${err.message}\n${err.stack}\n`)
-  process.exit(1)
-})
+// Run only when executed (`node scripts/render/echarts-ssr.mjs`), not when a
+// test imports buildChartOption. Compare real paths: Node builds
+// import.meta.url from the realpath, but the caller may pass a path through a
+// symlink / junction. Case-insensitive: Windows drive letters vary.
+function realPathOrResolved(p) {
+  try { return realpathSync(p) } catch { return resolve(p) }
+}
+const invokedPath = process.argv[1] ? realPathOrResolved(process.argv[1]) : ''
+const isMain = invokedPath.toLowerCase() === realPathOrResolved(fileURLToPath(import.meta.url)).toLowerCase()
+if (isMain) {
+  main().catch(err => {
+    process.stderr.write(`[echarts-ssr] fatal: ${err.message}\n${err.stack}\n`)
+    process.exit(1)
+  })
+}
