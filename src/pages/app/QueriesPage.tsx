@@ -42,6 +42,7 @@ import {
   PanelRightClose,
   History,
   Trash2,
+  ArrowDownAZ,
 } from 'lucide-react'
 
 import {
@@ -64,12 +65,15 @@ import { useEnv } from '../../contexts/EnvContext.jsx'
 import { useProject } from '../../contexts/ProjectContext.jsx'
 import { useCanWrite } from '../../contexts/OrgContext.jsx'
 import { useUi } from '../../contexts/UiContext.jsx'
+import { compareQueriesByLabel } from '../../lib/querySort.js'
 import { usePageCrumb } from '../../components/app/PageShell.jsx'
 import QueryWorkspace from './QueryWorkspace.jsx'
 import PreaggregationsPanel from './PreaggregationsPanel.jsx'
 
 // Remembers whether the right-hand Queries rail is open, across visits.
 const QUERIES_PANEL_STORAGE_KEY = 'nubi:queries-panel-open'
+// Remembers whether the Registry list is shown A→Z (off = API order).
+const REGISTRY_SORT_ALPHA_STORAGE_KEY = 'nubi:queries-registry-sort-alpha'
 
 // ---------------------------------------------------------------------------
 // New ad-hoc query template
@@ -198,7 +202,21 @@ function QueriesPanel({
     (q.id ?? '').toLowerCase().includes(searchQuery.toLowerCase())
   )
 
-  const registeredFiltered = filtered.filter(q => !q.isNew && !q._localId?.startsWith('adhoc'))
+  // Display-only A→Z toggle for the Registry list; never reorders source state.
+  const [sortAlpha, setSortAlpha] = useState(() => {
+    try {
+      return window.localStorage.getItem(REGISTRY_SORT_ALPHA_STORAGE_KEY) === '1'
+    } catch { return false }
+  })
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(REGISTRY_SORT_ALPHA_STORAGE_KEY, sortAlpha ? '1' : '0')
+    } catch { /* best-effort persistence only */ }
+  }, [sortAlpha])
+
+  const registeredOnly = filtered.filter(q => !q.isNew && !q._localId?.startsWith('adhoc'))
+  const registeredFiltered = sortAlpha ? [...registeredOnly].sort(compareQueriesByLabel) : registeredOnly
   const draftFiltered = filtered.filter(q => q.isNew || q._localId?.startsWith('adhoc'))
 
   return (
@@ -346,7 +364,21 @@ function QueriesPanel({
         {/* Registered queries */}
         {registeredFiltered.length > 0 && (
           <div>
-            <p className="qr-group">Registry <span className="ap-mono">{registeredFiltered.length}</span></p>
+            <p className="qr-group">
+              Registry <span className="ap-mono">{registeredFiltered.length}</span>
+              <Button
+                variant={sortAlpha ? 'primary' : 'ghost'}
+                size="icon-xs"
+                className="ml-auto -mt-[9px] -mb-[3px]"
+                onClick={() => setSortAlpha(v => !v)}
+                data-testid="queries-registry-sort-toggle"
+                aria-pressed={sortAlpha}
+                aria-label="Sort alphabetically"
+                title="Sort alphabetically"
+              >
+                <ArrowDownAZ size={12} aria-hidden="true" />
+              </Button>
+            </p>
             {registeredFiltered.map(q => (
               <QueryListItem
                 key={q.id}
