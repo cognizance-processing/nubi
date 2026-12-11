@@ -186,6 +186,17 @@ function paramInputType(type) {
   return 'text'
 }
 
+// Without a `max`, Chrome's native date picker lets the year segment take up
+// to 6 digits (e.g. 202501). Capping at year 9999 limits it to 4.
+const DATE_INPUT_MAX = '9999-12-31'
+const DATETIME_INPUT_MAX = '9999-12-31T23:59'
+
+function paramInputMax(type) {
+  if (type === 'date') return DATE_INPUT_MAX
+  if (type === 'datetime') return DATETIME_INPUT_MAX
+  return undefined
+}
+
 /**
  * Seed the run-form values from the params' declared defaults.
  *
@@ -274,6 +285,7 @@ function ParamInputRow({ param, value, onChange }) {
         <div className="flex items-center gap-1">
           <input
             type="date"
+            max={DATE_INPUT_MAX}
             value={v.from ?? ''}
             onChange={e => setSide('from', e.target.value)}
             aria-label={`${param.name} from`}
@@ -282,6 +294,7 @@ function ParamInputRow({ param, value, onChange }) {
           <span className="text-xs text-subtle">to</span>
           <input
             type="date"
+            max={DATE_INPUT_MAX}
             value={v.to ?? ''}
             onChange={e => setSide('to', e.target.value)}
             aria-label={`${param.name} to`}
@@ -327,6 +340,7 @@ function ParamInputRow({ param, value, onChange }) {
       ) : (
         <input
           type={paramInputType(param.type)}
+          max={paramInputMax(param.type)}
           value={value ?? ''}
           onChange={e => onChange(param.name, e.target.value)}
           placeholder={param.default != null ? `default: ${param.default}` : param.required ? 'required' : 'optional'}
