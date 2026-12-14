@@ -36,6 +36,7 @@ export {
   DEFAULT_PRESETS,
   PRESET_LABELS,
   FILTER_BOX_CLS,
+  chooseFilterOptions,
 } from './helpers.js'
 
 // ---------------------------------------------------------------------------
@@ -97,6 +98,7 @@ export function tableToOptions(table, props: Record<string, any> = {}) {
  * @returns {{
  *   options: Array<{value,label}>,
  *   loading: boolean,
+ *   loaded: boolean,          // an answer has arrived (even an empty one)
  *   mode: 'static' | 'search',
  *   onSearch: (q: string) => void,
  *   labelFor: (value: string) => string,
@@ -123,6 +125,9 @@ export function useFilterOptions(widget, resolved = undefined) {
 
   const [options, setOptions] = useState([])
   const [loading, setLoading] = useState(false)
+  // True once an answer has arrived, even an empty one, so the filter can tell
+  // "nothing to offer" apart from "not loaded yet" (chooseFilterOptions).
+  const [loaded, setLoaded] = useState(false)
   const [capped, setCapped] = useState(false)
   const labelCache = useRef(new Map())   // value → label, survives result pages
   const timer = useRef(null)
@@ -155,6 +160,7 @@ export function useFilterOptions(widget, resolved = undefined) {
       const opts = tableToOptions(table, p)
       for (const o of opts) labelCache.current.set(o.value, o.label)
       setOptions(opts)
+      setLoaded(true)
       // Heuristic "showing first N" footer when the result fills a typical cap.
       setCapped(opts.length >= 500)
     } catch (err) {
@@ -190,7 +196,7 @@ export function useFilterOptions(widget, resolved = undefined) {
   )
 
   return useMemo(
-    () => ({ options, loading, mode, onSearch, refetch, labelFor, capped }),
-    [options, loading, mode, onSearch, refetch, labelFor, capped],
+    () => ({ options, loading, loaded, mode, onSearch, refetch, labelFor, capped }),
+    [options, loading, loaded, mode, onSearch, refetch, labelFor, capped],
   )
 }
