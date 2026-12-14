@@ -57,6 +57,7 @@ import {
   DateRangePicker,
   normOption,
   useFilterOptions,
+  chooseFilterOptions,
   FILTER_BOX_CLS,
 } from '../inputs/index.js'
 
@@ -193,6 +194,7 @@ export default function FilterWidget({ widget, options = [] }) {
   const {
     options: queryOptions,
     loading: optionsLoading,
+    loaded: optionsLoaded,
     mode: optionsMode,
     onSearch,
     refetch,
@@ -214,9 +216,16 @@ export default function FilterWidget({ widget, options = [] }) {
     // Intentionally depend ONLY on refireEpoch so this fires once per cascade bump.
   }, [refireEpoch])
 
-  // Choose the option source: search-mode results, else the static prop.
+  // Choose the option source: the widget's own query answer (search mode, or a
+  // list linked to other filters) once it has arrived, even when it is empty;
+  // else the static prop.
   const cascades = Boolean(wProps.options_params && Object.values(wProps.options_params).some((v: any) => v?.ref))
-  const rawOptions = (optionsMode === 'search' || cascades) && queryOptions.length > 0 ? queryOptions : options
+  const rawOptions = chooseFilterOptions({
+    live: optionsMode === 'search' || cascades,
+    loaded: optionsLoaded,
+    queryOptions,
+    seedOptions: options,
+  })
   const normed = useMemo(() => (rawOptions ?? []).map(normOption), [rawOptions])
 
   // In search mode, ensure already-selected values still have a row+label even

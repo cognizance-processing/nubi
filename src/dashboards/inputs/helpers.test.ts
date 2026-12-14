@@ -24,6 +24,7 @@ import {
   resolveDateRange,
   DEFAULT_PRESETS,
   PRESET_LABELS,
+  chooseFilterOptions,
 } from './helpers.js'
 
 // ---------------------------------------------------------------------------
@@ -271,4 +272,28 @@ test('isFilterApplied: scalars', () => {
   assert.equal(isFilterApplied('Gauteng'), true)
   assert.equal(isFilterApplied(0), true)
   assert.equal(isFilterApplied(false), true)
+})
+
+// ---------------------------------------------------------------------------
+// chooseFilterOptions — which option list a filter shows
+// ---------------------------------------------------------------------------
+
+const SEED = [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }]
+
+test('chooseFilterOptions: a linked list the other picks leave empty offers nothing', () => {
+  assert.deepEqual(chooseFilterOptions({ live: true, loaded: true, queryOptions: [], seedOptions: SEED }), [])
+})
+
+test('chooseFilterOptions: a linked list shows its own answer once it has arrived', () => {
+  const answer = [{ value: 'b', label: 'B' }]
+  assert.equal(chooseFilterOptions({ live: true, loaded: true, queryOptions: answer, seedOptions: SEED }), answer)
+})
+
+test('chooseFilterOptions: until the first answer arrives the seed list is shown', () => {
+  assert.equal(chooseFilterOptions({ live: true, loaded: false, queryOptions: [], seedOptions: SEED }), SEED)
+})
+
+test('chooseFilterOptions: a plain static filter always shows the seed list', () => {
+  assert.equal(chooseFilterOptions({ live: false, loaded: true, queryOptions: [], seedOptions: SEED }), SEED)
+  assert.equal(chooseFilterOptions({ live: false, loaded: true, queryOptions: [{ value: 'x', label: 'X' }], seedOptions: SEED }), SEED)
 })
