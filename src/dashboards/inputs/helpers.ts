@@ -253,3 +253,24 @@ export const FILTER_LABEL_CLS =
  */
 export const FILTER_BOX_CLS =
   'rounded-filter border border-filter bg-surface shadow-filter hover:border-fg'
+
+/**
+ * Which option list a filter shows (FilterWidget).
+ *
+ * A filter whose options come from its own query (search mode, or a list
+ * linked to other filters through options_params refs) shows that query's
+ * answer once it has arrived, even when the answer is empty. A linked list
+ * that the other picks leave empty must offer nothing: falling back to the
+ * list loaded when the board opened offered values that match none of the
+ * other picks, and picking one emptied every box. Until the first answer
+ * arrives, and for a plain static filter, the list SpecRenderer's loader
+ * fetched (the seed) is shown.
+ */
+export function chooseFilterOptions<T>({ live, loaded, queryOptions, seedOptions }: {
+  live: boolean
+  loaded: boolean
+  queryOptions: T[]
+  seedOptions: T[]
+}): T[] {
+  return live && loaded ? queryOptions : seedOptions
+}
