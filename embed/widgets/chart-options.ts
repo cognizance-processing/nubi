@@ -97,6 +97,8 @@
 import { scrubRenderedHtml } from '../../scripts/render/option-scrub.mjs'
 import { presetPalette, presetConfigFor } from '../../scripts/render/chart-palettes.mjs'
 import { safePalette, hexWithAlpha } from '../../scripts/render/colors.mjs'
+import { mapVisualMapLayout } from '../../scripts/render/map-title-clearance.mjs'
+import { buildChartTitleOption } from '../../scripts/render/chart-title-from-config.mjs'
 import { humaniseColumn } from './column-labels.js'
 
 // ---------------------------------------------------------------------------
@@ -398,23 +400,10 @@ function legendConfig(config, theme, { singleSeries = false, hasTitle = false } 
   return base
 }
 
+// The title is built by the module the SSR export also uses, so a PNG/PDF
+// draws it (and the map colour-scale clears it) exactly as the canvas does.
 function titleConfig(config, theme) {
-  const title = config.title
-  const subtext = config.subtitle
-  if (!title && !subtext) return undefined
-  if (typeof title === 'string' || title == null) {
-    // Left-aligned by default — matches how premium analytics products anchor a
-    // card's title to its reading edge. Object-form titles pass through untouched.
-    return {
-      text: title || '',
-      subtext: subtext || '',
-      left: 4,
-      top: 2,
-      textStyle: { color: theme.fg, fontSize: 13, fontWeight: 600 },
-      subtextStyle: { color: theme.fgMuted, fontSize: 11 },
-    }
-  }
-  return title // object form passed through
+  return buildChartTitleOption(config, { titleColor: theme.fg, subtitleColor: theme.fgMuted })
 }
 
 /**
@@ -1751,8 +1740,7 @@ function buildMap(table, e, config, theme, locale) {
       show: config.legend !== false,
       min,
       max: max > min ? max : min + 1,
-      left: 8,
-      bottom: 8,
+      ...mapVisualMapLayout(config),
       calculable: true,
       inRange: { color: [lowColor, highColor] },
       textStyle: { color: theme.fgMuted ?? theme.fg },
