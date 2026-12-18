@@ -19,6 +19,7 @@
  *   onClose    ()=>void
  *   onRemove   ()=>void    — optional; renders a Remove action in the header
  *   extraQueryIds (string | {id,name})[] — passed through to QueryPicker
+ *   namedParams object?    — the widget's resolved query params, for the data rail
  *   icon       Component   — lucide icon for the widget type
  *   rowHeight  number      — the board's grid row height, used to size the frame
  *   frameStyle object      — the widget's own style as CSS, applied to the
@@ -76,8 +77,8 @@ function cellText(v) {
  * This is the half of the workflow the sidebar could never fit: you pick a
  * query and immediately see its columns and real values next to the preview.
  */
-function DataRail({ widget, onChange, extraQueryIds }) {
-  const { columns, rows, rowCount, loading, error } = useQuerySample(widget.query_id, 8)
+function DataRail({ widget, onChange, extraQueryIds, namedParams }) {
+  const { columns, rows, rowCount, loading, error } = useQuerySample(widget.query_id, 8, namedParams)
 
   const setQueryId = (qid) => {
     const next = { ...widget, query_id: qid }
@@ -96,7 +97,7 @@ function DataRail({ widget, onChange, extraQueryIds }) {
       <div className="p-3 space-y-1.5 border-b border-border shrink-0">
         <FieldLabel className="flex items-center gap-1.5"><Database size={14} strokeWidth={1.5} /> Query</FieldLabel>
         <QueryPicker value={widget.query_id} onChange={setQueryId} extraIds={extraQueryIds} />
-        <QueryStatusLink queryId={widget.query_id} />
+        <QueryStatusLink queryId={widget.query_id} namedParams={namedParams} />
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
@@ -172,6 +173,9 @@ function DataRail({ widget, onChange, extraQueryIds }) {
 export default function WidgetFocusShell({
   widget, onChange, onClose, onRemove,
   extraQueryIds = [], icon: Icon, rowHeight = 60, frameStyle, preview, config,
+  // The widget's resolved query params (board variable defaults applied), so
+  // the data rail samples the same result the preview shows.
+  namedParams = undefined,
 }) {
   const [previewWidth, setPreviewWidth] = useState('full')
 
@@ -230,7 +234,7 @@ export default function WidgetFocusShell({
       <div className="flex-1 flex min-h-0">
         {isDataWidget && (
           <aside className="w-[280px] shrink-0 border-r border-border bg-surface flex flex-col" aria-label="Data">
-            <DataRail widget={widget} onChange={onChange} extraQueryIds={extraQueryIds} />
+            <DataRail widget={widget} onChange={onChange} extraQueryIds={extraQueryIds} namedParams={namedParams} />
           </aside>
         )}
 

@@ -744,11 +744,11 @@ export function FilterConfig({ widget, onChange, spec, onPatchWidget = undefined
   )
 }
 
-export function TextConfig({ widget, onChange }) {
+export function TextConfig({ widget, onChange, namedParams = undefined }) {
   const props = widget.props ?? {}
   const setProp = (key, value) => onChange({ ...widget, props: { ...props, [key]: value } })
   const source = props.source === 'query' ? 'query' : 'static'
-  const { columns, introspecting } = useColumnIntrospection(source === 'query' ? widget.query_id : null)
+  const { columns, introspecting } = useColumnIntrospection(source === 'query' ? widget.query_id : null, namedParams)
   // Same switching rules as ImageConfig: static drops the query binding so
   // exports (widget_query_targets) stop running the query for this widget.
   // Prefix/suffix are kept — harmless in static mode and handy when toggling back.

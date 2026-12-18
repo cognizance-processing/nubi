@@ -113,7 +113,7 @@ import DateDisplayWidget from '../dashboards/widgets/DateDisplayWidget.jsx'
 import BreadcrumbWidget from '../dashboards/widgets/BreadcrumbWidget.jsx'
 import ExportShareMenu from '../components/ExportShareMenu.jsx'
 import DashboardCodeView from './DashboardCodeView.jsx'
-import { VariableProvider } from '../dashboards/VariableStore.jsx'
+import { VariableProvider, resolveParams } from '../dashboards/VariableStore.jsx'
 import SpecRenderer, { buildVariableDefaults } from '../dashboards/SpecRenderer.jsx'
 import { backgroundToCss, styleToCss } from '../dashboards/widgetHtml.js'
 import { useTheme } from '../contexts/ThemeContext.jsx'
@@ -579,8 +579,8 @@ function MetricBindingSection({ widget, onChange }) {
 // FilterConfig, TextConfig, PlacementControl, applyPlacement, effectivePlacement are all
 // imported from ./shared/index.js
 
-function PivotConfig({ widget, onChange }) {
-  const { columns, introspecting } = useColumnIntrospection(widget.query_id)
+function PivotConfig({ widget, onChange, namedParams = undefined }) {
+  const { columns, introspecting } = useColumnIntrospection(widget.query_id, namedParams)
   const enc = widget.encoding ?? {}
   const props = widget.props ?? {}
   const setEncoding = (key, val) => onChange({ ...widget, encoding: { ...enc, [key]: val } })
@@ -640,7 +640,7 @@ function SectionConfig({ widget, onChange }) {
 // ImageConfig — upload a file, or fetch by URL, for an `image` widget
 // ---------------------------------------------------------------------------
 
-function ImageConfig({ widget, onChange }) {
+function ImageConfig({ widget, onChange, namedParams = undefined }) {
   const props = widget.props ?? {}
   const setProps = (key, val) => onChange({ ...widget, props: { ...props, [key]: val } })
   const [urlInput, setUrlInput] = useState('')
@@ -648,7 +648,7 @@ function ImageConfig({ widget, onChange }) {
   const [error, setError] = useState('')
   const fileInputRef = useRef(null)
   const source = props.source === 'query' ? 'query' : 'static'
-  const { columns, introspecting } = useColumnIntrospection(source === 'query' ? widget.query_id : null)
+  const { columns, introspecting } = useColumnIntrospection(source === 'query' ? widget.query_id : null, namedParams)
   const previewSrc = props.url ? safeImageSrc(resolveImageUrl(props.url)) : null
 
   const handleFile = async (file) => {
@@ -904,12 +904,12 @@ const DATE_DISPLAY_FORMATS = [
   { value: 'raw', label: 'Raw — leave the value untouched' },
 ]
 
-function DateDisplayConfig({ widget, onChange, spec }) {
+function DateDisplayConfig({ widget, onChange, spec, namedParams = undefined }) {
   const props = widget.props ?? {}
   const setProps = (key, val) => onChange({ ...widget, props: { ...props, [key]: val } })
   const source = props.source ?? 'variable'
   const specVariables = Array.isArray(spec?.variables) ? spec.variables : []
-  const { columns, introspecting } = useColumnIntrospection(source === 'query' ? widget.query_id : null)
+  const { columns, introspecting } = useColumnIntrospection(source === 'query' ? widget.query_id : null, namedParams)
 
   return (
     <div className="space-y-3">
@@ -1816,11 +1816,21 @@ function ConfigPanel({
   sharedEditRefId, onSaveSharedDefinition, onCancelSharedEdit, savingShared,
   // Filter wiring: reach other widgets on the board, and declare variables.
   onPatchWidget, onCreateVariable, onRenameVariable = undefined, resolveWidget,
+  // The board's variable defaults (the editor's previewVariableDefaults).
+  variableDefaults = undefined,
 }) {
   const focus = variant === 'focus'
   // Declared params for every registered query — shared, cached, so binding a
   // query can wire it up without a round trip per selection.
   const { paramsById } = useQueryParamsIndex()
+  // The widget's params resolved against the board's variable defaults — the
+  // same values WidgetPreview runs the query with — so the query status and
+  // column pickers don't report a required param as missing.
+  const resolvedParams = useMemo(
+    () => resolveParams(widget?.params ?? {}, variableDefaults),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [JSON.stringify(widget?.params ?? {}), variableDefaults],
+  )
   // What the last query pick connected on its own, so the panel can say so
   // rather than changing the widget silently. Keyed by widget id: selecting a
   // different widget must not inherit the previous one's note.
@@ -1986,7 +1996,7 @@ function ConfigPanel({
               <QueryPicker value={widget.query_id} onChange={setQueryId} extraIds={extraQueryIds} />
               {/* Live status + jump into the query editor — without this the only
                   relationship between a widget and its data was a typed id. */}
-              <QueryStatusLink queryId={widget.query_id} />
+              <QueryStatusLink queryId={widget.query_id} namedParams={resolvedParams} />
               {autoBound?.widgetId === widget.id && (
                 <p className="text-[10px] text-accent flex items-start gap-1 leading-relaxed"
                   data-testid="param-autobind-note">
@@ -2019,10 +2029,10 @@ function ConfigPanel({
 
       {effectiveTab === 'widget' && (
         <div className="space-y-4">
-          {widget.type === 'chart' && <ChartConfig widget={widget} onChange={onChange} />}
-          {(widget.type === 'kpi' || widget.type === 'metric') && <KpiConfig widget={widget} onChange={onChange} />}
-          {widget.type === 'table' && <TableConfig widget={widget} onChange={onChange} />}
-          {widget.type === 'pivot' && <PivotConfig widget={widget} onChange={onChange} />}
+          {widget.type === 'chart' && <ChartConfig widget={widget} onChange={onChange} namedParams={resolvedParams} />}
+          {(widget.type === 'kpi' || widget.type === 'metric') && <KpiConfig widget={widget} onChange={onChange} namedParams={resolvedParams} />}
+          {widget.type === 'table' && <TableConfig widget={widget} onChange={onChange} namedParams={resolvedParams} />}
+          {widget.type === 'pivot' && <PivotConfig widget={widget} onChange={onChange} namedParams={resolvedParams} />}
           {widget.type === 'filter' && (
             <FilterConfig
               widget={widget} onChange={onChange} spec={spec}
@@ -2032,12 +2042,12 @@ function ConfigPanel({
               resolveWidget={resolveWidget}
             />
           )}
-          {widget.type === 'text' && <TextConfig widget={widget} onChange={onChange} />}
+          {widget.type === 'text' && <TextConfig widget={widget} onChange={onChange} namedParams={resolvedParams} />}
           {widget.type === 'section' && <SectionConfig widget={widget} onChange={onChange} />}
-          {widget.type === 'image' && <ImageConfig widget={widget} onChange={onChange} />}
+          {widget.type === 'image' && <ImageConfig widget={widget} onChange={onChange} namedParams={resolvedParams} />}
           {widget.type === 'stepper' && <StepperConfig widget={widget} onChange={onChange} />}
           {widget.type === 'divider' && <DividerConfig widget={widget} onChange={onChange} />}
-          {widget.type === 'datedisplay' && <DateDisplayConfig widget={widget} onChange={onChange} spec={spec} />}
+          {widget.type === 'datedisplay' && <DateDisplayConfig widget={widget} onChange={onChange} spec={spec} namedParams={resolvedParams} />}
           {widget.type === 'breadcrumb' && <BreadcrumbConfig widget={widget} onChange={onChange} spec={spec} />}
 
           {widget.type === 'chart' && <DrilldownSection widget={widget} onChange={onChange} />}
@@ -4637,6 +4647,7 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
         onCreateVariable={createVariable}
         onRenameVariable={renameVariable}
         resolveWidget={resolveEntry}
+        variableDefaults={previewVariableDefaults}
       />
     )
   }
@@ -4980,6 +4991,7 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
         onCreateVariable={createVariable}
         onRenameVariable={renameVariable}
         resolveWidget={resolveEntry}
+        variableDefaults={previewVariableDefaults}
       />
     )
     return null
@@ -5418,6 +5430,7 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
           rowHeight={spec.layout?.row_height ?? 60}
           frameStyle={styleToCss(focusedWidget.style, focusedWidget.style?.themeAdapt === false ? undefined : adaptCtx)}
           preview={<WidgetPreview widget={focusedWidget} variableDefaults={previewVariableDefaults} />}
+          namedParams={resolveParams(focusedWidget.params ?? {}, previewVariableDefaults)}
           config={
             <ConfigPanel
               variant="focus"
@@ -5441,6 +5454,7 @@ export default function DashboardEditor({ boardId = null, onSaved, onSpecChange,
               onCreateVariable={createVariable}
               onRenameVariable={renameVariable}
               resolveWidget={resolveEntry}
+              variableDefaults={previewVariableDefaults}
             />
           }
         />
