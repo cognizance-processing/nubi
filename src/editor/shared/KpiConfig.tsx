@@ -13,8 +13,8 @@ import { useColumnIntrospection } from './useInspectorData.js'
 import { IconPicker } from './IconPicker.jsx'
 import { parseNumberInput } from './numberInput.js'
 
-export function KpiConfig({ widget, onChange }) {
-  const { columns, introspecting } = useColumnIntrospection(widget.query_id)
+export function KpiConfig({ widget, onChange, namedParams = undefined }) {
+  const { columns, introspecting } = useColumnIntrospection(widget.query_id, namedParams)
   const enc = widget.encoding ?? {}
   const props = widget.props ?? {}
   const style = widget.style ?? {}

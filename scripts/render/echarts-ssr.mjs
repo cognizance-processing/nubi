@@ -72,6 +72,8 @@ import { existsSync, readFileSync, realpathSync } from 'fs'
 import { safeColor, safePalette, hexWithAlpha } from './colors.mjs'
 import { presetPalette, presetConfigFor } from './chart-palettes.mjs'
 import { scrubRenderedHtml } from './option-scrub.mjs'
+import { mapVisualMapLayout } from './map-title-clearance.mjs'
+import { buildChartTitleOption } from './chart-title-from-config.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -1054,22 +1056,16 @@ function renderChart(widget, colMap, width, height, theme = 'light') {
   // A chart's `config.title` / `config.subtitle` were dropped entirely by the
   // server builders, so a titled chart came out of a thumbnail or a PDF
   // untitled. Emitted here, once, rather than in each per-type builder — the
-  // title is chrome around the plot, not part of any series.
+  // title is chrome around the plot, not part of any series. Built by the same
+  // function as the browser's titleConfig, so custom title styling (and the
+  // map colour scale's clearance below it) match the live chart.
   const cfg = widget.config || {}
-  const titleText = typeof cfg.title === 'string' ? cfg.title : cfg.title?.text
-  const subtitleText = typeof cfg.subtitle === 'string' ? cfg.subtitle : undefined
-  if (titleText || subtitleText) {
-    option.title = {
-      text: titleText || '',
-      subtext: subtitleText || '',
-      left: 4,
-      top: 2,
-      textStyle: { color: titleColor, fontSize: 13, fontWeight: 600 },
-      subtextStyle: { color: axisColor, fontSize: 11 },
-    }
+  const title = buildChartTitleOption(cfg, { titleColor, subtitleColor: axisColor })
+  if (title) {
+    option.title = title
     // Give the plot room for it, the way baseFrame does in the browser builder.
     if (option.grid) {
-      option.grid = { ...option.grid, top: Math.max(option.grid.top ?? 0, subtitleText ? 56 : 36) }
+      option.grid = { ...option.grid, top: Math.max(option.grid.top ?? 0, title.subtext ? 56 : 36) }
     }
   }
   // `radiusAxis` carries the ring labels on a radial bar, which are the only
@@ -1086,6 +1082,10 @@ function renderChart(widget, colMap, width, height, theme = 'light') {
     }
   }
   if (option.legend) option.legend = { ...option.legend, textStyle: { color: axisColor } }
+  // A map's colour scale carries min/max labels; theme them like legend text.
+  if (option.visualMap && !Array.isArray(option.visualMap)) {
+    option.visualMap = { ...option.visualMap, textStyle: { color: axisColor } }
+  }
   const chart = echartsInit(null, null, { renderer: 'svg', ssr: true, width, height })
   try {
     // Same rule as the browser builder: nothing spec-supplied is drawn as markup.
@@ -1520,8 +1520,11 @@ function buildMap(colMap, enc, config) {
   const max = finite.length ? Math.max(...finite) : 1
   return {
     visualMap: {
-      type: 'continuous', show: false,
+      // Same as the embed: the scale shows unless legend:false, and only the
+      // control hides — the visualMap still paints the regions.
+      type: 'continuous', show: config.legend !== false,
       min, max: max > min ? max : min + 1,
+      ...mapVisualMapLayout(config),
       inRange: { color: [config.lowColor || '#e5e7eb', config.highColor || '#2a78d6'] },
     },
     series: [{

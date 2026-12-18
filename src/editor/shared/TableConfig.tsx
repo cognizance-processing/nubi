@@ -496,8 +496,8 @@ export function ConditionalRulesEditor({ columns, rules, onChange }) {
   )
 }
 
-export function TableConfig({ widget, onChange }) {
-  const { columns: allCols, introspecting } = useColumnIntrospection(widget.query_id)
+export function TableConfig({ widget, onChange, namedParams = undefined }) {
+  const { columns: allCols, introspecting } = useColumnIntrospection(widget.query_id, namedParams)
   const props = widget.props ?? {}
   const setProps = (key, val) => onChange({ ...widget, props: { ...props, [key]: val } })
 

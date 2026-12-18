@@ -14,6 +14,8 @@ import {
   lerpGaugeArcColor, GAUGE_ARC_START, GAUGE_ARC_END, gaugeTargetValue,
   resolveGaugeArcCaps, clearLabelTop, avoidOverlapLabelLayout, planColumn,
 } from '../widgets/chart-options.js'
+import { MAP_SCALE_EDGE_INSET, mapTitleBlockHeight, mapVisualMapLayout } from '../../scripts/render/map-title-clearance.mjs'
+import { buildChartTitleOption } from '../../scripts/render/chart-title-from-config.mjs'
 
 // Generic categorical sample (x = category, y = value, color = group).
 const CAT_ROWS = [
@@ -1558,5 +1560,108 @@ describe('gaugeTargetValue', () => {
     expect(gaugeTargetValue([{ v: 5 }, { v: 72 }], { y: 'v' })).toBe(72)
     expect(gaugeTargetValue([{ v: 5 }], { value: 'v' })).toBe(5)
     expect(gaugeTargetValue([], { y: 'v' })).toBeNull()
+  })
+})
+
+describe('map — Legend drives the colour scale (visualMap)', () => {
+  // Shared with the SSR renderer: the builder must use it, not its own numbers.
+  const rows = [{ p: 'Gauteng', v: 10 }, { p: 'Western Cape', v: 4 }]
+  const mapOpt = (config: any = {}) => buildChartOption({
+    type: 'map', table: rows, encoding: { name: 'p', value: 'v' },
+    config: { map: 'south-africa', ...config },
+  })
+
+  test('unset or legend:true keeps the scale bottom-left, shown', () => {
+    for (const cfg of [{}, { legend: true }, { legend: {} }]) {
+      const vm = mapOpt(cfg).visualMap
+      expect(vm.show).toBe(true)
+      expect(vm).toMatchObject({ left: 8, bottom: 8 })
+      expect(vm.right).toBeUndefined()
+    }
+  })
+
+  test('corner positions put a vertical scale in that corner', () => {
+    // No title, so the top corners sit on the plain edge inset.
+    const cases = {
+      'bottom-left': { left: 8, bottom: 8 },
+      'bottom-right': { right: 8, bottom: 8 },
+      'top-left': { left: 8, top: MAP_SCALE_EDGE_INSET },
+      'top-right': { right: 8, top: MAP_SCALE_EDGE_INSET },
+    }
+    for (const [position, place] of Object.entries(cases)) {
+      const vm = mapOpt({ legend: { position } }).visualMap
+      expect(vm).toMatchObject({ show: true, orient: 'vertical', ...place })
+      // Only the two sides of its own corner are set.
+      for (const side of ['left', 'right', 'top', 'bottom']) {
+        if (!(side in place)) expect(vm[side]).toBeUndefined()
+      }
+    }
+    // Explicit bottom-left is exactly the default placement.
+    const { visualMap: dflt } = mapOpt({})
+    const { visualMap: bl } = mapOpt({ legend: { position: 'bottom-left' } })
+    expect(bl).toEqual(dflt)
+  })
+
+  test('old edge positions and unknown values fall back to bottom-left', () => {
+    const { visualMap: dflt } = mapOpt({})
+    for (const position of ['top', 'bottom', 'left', 'right', 'middle']) {
+      expect(mapOpt({ legend: { position } }).visualMap).toEqual(dflt)
+    }
+  })
+
+  test('top corners start below the title block, derived from its styling', () => {
+    const topOf = (config) => mapOpt(config).visualMap.top
+    for (const position of ['top-left', 'top-right']) {
+      const legend = { position }
+      const cases = [
+        { legend },
+        { legend, title: 'Sales' },
+        { legend, title: 'Sales', subtitle: 'By province' },
+        { legend, title: { text: 'Sales', textStyle: { fontSize: 28 } } },
+        { legend, title: { text: 'Sales', top: 20, padding: 10 } },
+      ]
+      // The builder uses the shared formula, whatever the title looks like.
+      for (const c of cases) {
+        expect(topOf(c)).toBe(MAP_SCALE_EDGE_INSET + mapTitleBlockHeight(c))
+        expect(mapOpt(c).visualMap).toMatchObject(mapVisualMapLayout(c))
+      }
+      const [none, title, withSub, bigFont, lowered] = cases.map(topOf)
+      expect(none).toBe(MAP_SCALE_EDGE_INSET)
+      expect(title).toBeGreaterThan(none)
+      expect(withSub).toBeGreaterThan(title)
+      expect(bigFont).toBeGreaterThan(title)
+      expect(lowered).toBeGreaterThan(title)
+    }
+  })
+
+  test('the canvas title is the shared title option, the one the export draws', () => {
+    const theme = { fg: '#111111', fgMuted: '#777777' }
+    for (const config of [
+      { title: 'map query' },
+      { title: 'Sales', subtitle: 'By province' },
+      { title: { text: 'Sales', textStyle: { fontSize: 28 }, top: 10 } },
+    ]) {
+      const opt = buildChartOption({
+        type: 'map', table: rows, encoding: { name: 'p', value: 'v' }, theme,
+        config: { map: 'south-africa', ...config },
+      })
+      expect(opt.title).toEqual(buildChartTitleOption(config, { titleColor: '#111111', subtitleColor: '#777777' }))
+    }
+  })
+
+  test('bottom corners ignore the title', () => {
+    for (const position of ['bottom-left', 'bottom-right']) {
+      const vm = mapOpt({ title: 'Sales', subtitle: 'By province', legend: { position } }).visualMap
+      expect(vm.bottom).toBe(8)
+      expect(vm.top).toBeUndefined()
+    }
+  })
+
+  test('legend:false hides the scale but keeps the colour mapping', () => {
+    const opt = mapOpt({ legend: false })
+    expect(opt.visualMap.show).toBe(false)
+    expect(opt.visualMap.inRange.color).toHaveLength(2)
+    // A map never gets a series legend (it would scatter one dot per region).
+    expect(opt.legend).toBeUndefined()
   })
 })

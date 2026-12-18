@@ -57,6 +57,15 @@ const VALUE_FORMAT_OPTIONS = [
 ]
 
 const LEGEND_POSITIONS = ['top', 'bottom', 'left', 'right']
+// A map has no series legend: `config.legend` places its colour scale
+// (visualMap) in a corner instead. Any other saved position renders, and is
+// shown here, as bottom-left (see mapVisualMapLayout).
+const MAP_SCALE_POSITIONS = [
+  { value: 'bottom-left', label: 'Bottom left' },
+  { value: 'bottom-right', label: 'Bottom right' },
+  { value: 'top-left', label: 'Top left' },
+  { value: 'top-right', label: 'Top right' },
+]
 
 /**
  * SeriesList — an ordered list of column pickers for combo bar/line series.
@@ -111,8 +120,8 @@ function SeriesList({ label, hint, series, columns, onChange }) {
   )
 }
 
-export function ChartConfig({ widget, onChange }) {
-  const { columns, table, introspecting } = useColumnIntrospection(widget.query_id)
+export function ChartConfig({ widget, onChange, namedParams = undefined }) {
+  const { columns, table, introspecting } = useColumnIntrospection(widget.query_id, namedParams)
   const enc = widget.encoding ?? {}
   const cfg = widget.config ?? {}
   const wProps = widget.props ?? {}
@@ -487,7 +496,24 @@ export function ChartConfig({ widget, onChange }) {
           />
         )}
 
-        {/* Legend */}
+        {/* Legend — on a map, the colour scale's corner (see MAP_SCALE_POSITIONS) */}
+        {isMap ? (
+        <div>
+          <FieldLabel>Color scale</FieldLabel>
+          <select
+            className={selectCls}
+            value={cfg.legend === false ? 'none'
+              : (MAP_SCALE_POSITIONS.some(p => p.value === cfg.legend?.position) ? cfg.legend.position : 'bottom-left')}
+            onChange={e => {
+              if (e.target.value === 'none') setConfig('legend', false)
+              else setConfig('legend', { position: e.target.value })
+            }}
+          >
+            <option value="none">Hidden</option>
+            {MAP_SCALE_POSITIONS.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
+          </select>
+        </div>
+        ) : (
         <div>
           <FieldLabel>Legend</FieldLabel>
           <div className="flex gap-1.5">
@@ -504,6 +530,7 @@ export function ChartConfig({ widget, onChange }) {
             </select>
           </div>
         </div>
+        )}
 
         <div className="flex gap-1.5">
           <div className="flex-1">

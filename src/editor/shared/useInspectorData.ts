@@ -3,8 +3,8 @@
  * Shared editor primitives (used by DashboardEditor).
  *
  * Exports:
- *   useColumnIntrospection(queryId) → { columns: string[], introspecting: bool }
- *   useQuerySample(queryId, limit)  → { columns, rows, rowCount, loading, error }
+ *   useColumnIntrospection(queryId, namedParams?) → { columns: string[], introspecting: bool }
+ *   useQuerySample(queryId, limit, namedParams?)  → { columns, rows, rowCount, loading, error }
  *   useMetricsList()                → MetricRow[]
  *   useWidgetLibrary()              → { rows, loading, reload }
  *   useWidgetUsage(id)              → { count, boards } | null | undefined
@@ -18,10 +18,24 @@ import { listLibraryWidgets, getWidgetUsage } from '../../lib/widgetLibrary.js'
 import { listRegisteredQueries } from '../../lib/api.js'
 
 /**
- * Run a query by ID and return its schema column names.
- * Resets whenever queryId changes. Degrades to [] on any failure.
+ * Run options for an inspector fetch. A widget bound to a parametric query
+ * runs with its resolved params on the canvas; the inspector must send the
+ * same ones, or a query with a required param reports a failure (and no
+ * columns) that the widget itself never hits. Empty params are omitted, as
+ * ChartWidget does.
  */
-export function useColumnIntrospection(queryId) {
+function runOpts(namedParams) {
+  return namedParams && Object.keys(namedParams).length > 0 ? { namedParams } : undefined
+}
+
+/**
+ * Run a query by ID and return its schema column names.
+ * Resets whenever queryId or the resolved params change. Degrades to [] on any failure.
+ */
+export function useColumnIntrospection(queryId, namedParams = undefined) {
+  // Keyed on the serialised params so a fresh-but-equal object each render
+  // does not refetch.
+  const paramsKey = JSON.stringify(namedParams ?? {})
   const [columns, setColumns] = useState([])
   // The Arrow table behind `columns`, for callers that want to look at the
   // VALUES too (the chart-type suggester profiles it). Null until it lands.
@@ -31,7 +45,7 @@ export function useColumnIntrospection(queryId) {
     if (!queryId) { setColumns([]); setTable(null); return }
     let cancelled = false
     setIntrospecting(true)
-    runArrowQueryById(queryId)
+    runArrowQueryById(queryId, runOpts(JSON.parse(paramsKey)))
       .then(({ table }) => {
         if (!cancelled) {
           // table is null when the query failed — degrade to no columns.
@@ -44,7 +58,7 @@ export function useColumnIntrospection(queryId) {
         if (!cancelled) { setColumns([]); setTable(null); setIntrospecting(false) }
       })
     return () => { cancelled = true }
-  }, [queryId])
+  }, [queryId, paramsKey])
   return { columns, table, introspecting }
 }
 
@@ -56,7 +70,8 @@ export function useColumnIntrospection(queryId) {
  * Unlike useColumnIntrospection this surfaces the failure, because the data
  * rail has room to explain why a query came back empty.
  */
-export function useQuerySample(queryId, limit = 8) {
+export function useQuerySample(queryId, limit = 8, namedParams = undefined) {
+  const paramsKey = JSON.stringify(namedParams ?? {})
   const [state, setState] = useState({ columns: [], rows: [], rowCount: 0, loading: false, error: null })
 
   useEffect(() => {
@@ -64,7 +79,7 @@ export function useQuerySample(queryId, limit = 8) {
     let cancelled = false
     setState(s => ({ ...s, loading: true, error: null }))
 
-    runArrowQueryById(queryId)
+    runArrowQueryById(queryId, runOpts(JSON.parse(paramsKey)))
       .then(({ table, error }) => {
         if (cancelled) return
         // A failed query reports its real reason instead of an empty sample.
@@ -93,7 +108,7 @@ export function useQuerySample(queryId, limit = 8) {
       })
 
     return () => { cancelled = true }
-  }, [queryId, limit])
+  }, [queryId, limit, paramsKey])
 
   return state
 }
