@@ -1029,6 +1029,9 @@ function BreadcrumbConfig({ widget, onChange, spec, onCreateVariable = undefined
     [props.contextColumns],
   )
   const { columns: contextQueryColumns, introspecting } = useColumnIntrospection(widget.query_id || null)
+  const { paramsById } = useQueryParamsIndex()
+  // What the last context-query pick connected, keyed by widget id (as on the Data tab).
+  const [autoBound, setAutoBound] = useState(null)
 
   // A picked column the query no longer returns stays listed so it can be removed.
   const contextColumnChoices = [
@@ -1040,11 +1043,23 @@ function BreadcrumbConfig({ widget, onChange, spec, onCreateVariable = undefined
     : [...contextColumns, col])
   const setContextQuery = (id) => {
     if ((id || null) === (widget.query_id || null)) return
-    // Columns differ per query — re-pick them. Params are kept, as on the Data tab.
-    onChange({ ...widget, query_id: id || null, props: { ...props, contextColumns: [] } })
+    // Columns and params differ per query — re-pick columns, and re-wire params
+    // from scratch: a breadcrumb has no Parameters section, so bindings left
+    // over from the previous query could never be seen or removed.
+    const { params, added } = id
+      ? autoBindParams({}, paramsById.get(id), (spec?.variables ?? []).map(v => v.name))
+      : { params: {}, added: [] }
+    setAutoBound(added.length > 0 ? { widgetId: widget.id, added } : null)
+    onChange({
+      ...widget,
+      query_id: id || null,
+      params: Object.keys(params).length > 0 ? params : undefined,
+      props: { ...props, contextColumns: [] },
+    })
   }
   const clearContextQuery = () => {
     const { contextColumns: _drop, ...rest } = props
+    setAutoBound(null)
     onChange({ ...widget, query_id: null, params: undefined, props: rest })
   }
   const tracked = Array.isArray(props.variables) ? props.variables : []
@@ -1148,6 +1163,22 @@ function BreadcrumbConfig({ widget, onChange, spec, onCreateVariable = undefined
           there — the preview runs with live board variables.
         </p>
         <QueryPicker value={widget.query_id ?? ''} onChange={setContextQuery} />
+        {autoBound?.widgetId === widget.id && (
+          <p className="text-[10px] text-accent flex items-start gap-1 leading-relaxed"
+            data-testid="breadcrumb-context-autobind-note">
+            <Link2 size={11} className="mt-px flex-none" />
+            <span>
+              Context query connected to the{' '}
+              {autoBound.added.map((a, i) => (
+                <span key={a.param}>
+                  {i > 0 && (i === autoBound.added.length - 1 ? ' and ' : ', ')}
+                  <span className="font-mono">{a.variable}</span>
+                </span>
+              ))}{' '}
+              filter{autoBound.added.length > 1 ? 's' : ''} by name.
+            </span>
+          </p>
+        )}
         {widget.query_id && (
           <>
             <QueryStatusLink queryId={widget.query_id} />
