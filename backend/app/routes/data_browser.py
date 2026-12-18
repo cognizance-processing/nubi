@@ -37,9 +37,15 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.encoders import jsonable_encoder
 
 from app.auth.deps import current_user
-from app.auth.roles import require_writer
+from app.auth.roles import require_raw_data_author, require_raw_data_read, require_writer
 from app.connectors.arrow_io import ipc_stream_from_bytes, table_to_ipc_bytes
-from app.connectors.duckdb_conn import DuckDBConnector, open_duckdb_readonly, setup_s3_httpfs
+from app.connectors.duckdb_conn import (  # noqa: F401
+    DuckDBConnector,
+    connect_duckdb_datastore,
+    datastore_connector_type,
+    open_duckdb_readonly,
+    setup_s3_httpfs,
+)
 from app.connectors.introspect import (
     SYSTEM_SCHEMAS as _SYSTEM_SCHEMAS,
     introspect_tables as _introspect_tables_shared,
@@ -50,6 +56,7 @@ from app.connectors.plan import PhysicalPlan
 from app.errors import AppError
 from app.repos.provider import get_repo, Repo
 from app.routes import api_router
+from app.connectors.resolve import get_datastore as _get_datastore
 from app.routes._org import resolve_org_id as _resolve_org_id
 
 # ---------------------------------------------------------------------------
@@ -178,7 +185,7 @@ def _build_view_sql_from_s3_views(s3_views: dict[str, str]) -> str:
     return ";\n".join(stmts)
 
 
-def _build_duckdb_connector(cfg: dict[str, Any]) -> DuckDBConnector:
+def _build_duckdb_connector(cfg: dict[str, Any], org_id: str | None = None) -> DuckDBConnector:
     """Build a DuckDB connector from datastore config (read-only file or memory).
 
     Supported config shapes
@@ -204,48 +211,8 @@ def _build_duckdb_connector(cfg: dict[str, Any]) -> DuckDBConnector:
     variables before any view SQL is executed.
     Local ``/path/to/file`` paths continue to work without any changes.
     """
-    db_path = cfg.get("database") or cfg.get("path")
-    if db_path and db_path != ":memory:" and not db_path.startswith("s3://"):
-        return DuckDBConnector(open_duckdb_readonly(db_path))
-
-    # In-memory path (also used for s3:// Parquet datasets and multi-table views):
-    # 1. Create a fresh in-memory connection.
-    # 2. If any s3:// references are present, install httpfs + register SECRET.
-    # 3. Build / execute all view SQL statements so every table is visible for
-    #    introspection and row-sampling.
-    import duckdb as _duckdb_mem
-
-    _conn = _duckdb_mem.connect(database=":memory:")
-
-    if _cfg_references_s3(cfg):
-        try:
-            setup_s3_httpfs(_conn, cfg)
-        except Exception:
-            pass  # best-effort; let the view_sql fail with a clear error
-
-    # --- Collect all view SQL statements -----------------------------------
-    # Priority: s3_views dict > view_sql string.
-    # When both are present, s3_views takes precedence and view_sql is ignored
-    # to avoid registering stale / conflicting views.
-    _s3_views: dict[str, str] | None = cfg.get("s3_views")
-    if isinstance(_s3_views, dict) and _s3_views:
-        _view_sql_combined = _build_view_sql_from_s3_views(_s3_views)
-    else:
-        _view_sql_combined = cfg.get("view_sql") or ""
-
-    # Execute each semicolon-delimited statement individually.  This means a
-    # failure on one view does not silently prevent subsequent views from being
-    # registered (important for the multi-table demo connector).
-    if _view_sql_combined:
-        for _stmt in _view_sql_combined.split(";"):
-            _stmt = _stmt.strip()
-            if _stmt:
-                try:
-                    _conn.execute(_stmt)
-                except Exception:
-                    pass  # best-effort; introspection will surface any gap
-
-    return DuckDBConnector(_conn)
+    # All opening, validation and hardening lives in the shared helper.
+    return DuckDBConnector(connect_duckdb_datastore(cfg, org_id))
 
 
 def _make_plan(sql: str) -> PhysicalPlan:
@@ -504,13 +471,84 @@ def _writable_meta_duckdb(
 # ---------------------------------------------------------------------------
 
 
+# Remote table listings are cached per (org, datastore, config) for a few
+# minutes. Listing can be slow — BigQuery has no catalog-wide view, so it is one
+# metadata call per dataset (~45 s for a large project from a distant region) —
+# and every column/row request used to repeat it just to validate the table
+# name. ``GET /data/{id}/tables?refresh=true`` bypasses the cache.
+_TABLES_TTL_S = 300.0
+_TABLES_CACHE_MAX = 256
+_tables_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def _tables_cache_key(org_id: str | None, datastore_id: str, cfg: dict[str, Any]) -> str:
+    import hashlib  # noqa: PLC0415
+    import json  # noqa: PLC0415
+
+    digest = hashlib.sha256(
+        json.dumps(cfg, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    return f"{org_id}:{datastore_id}:{digest}"
+
+
+def _tables_cache_get(key: str) -> list[dict[str, Any]] | None:
+    import time  # noqa: PLC0415
+
+    hit = _tables_cache.get(key)
+    if hit is None:
+        return None
+    if hit[0] < time.monotonic():
+        _tables_cache.pop(key, None)
+        return None
+    return hit[1]
+
+
+def _tables_cache_put(key: str, tables: list[dict[str, Any]]) -> None:
+    import time  # noqa: PLC0415
+
+    if len(_tables_cache) >= _TABLES_CACHE_MAX:
+        _tables_cache.pop(next(iter(_tables_cache)), None)
+    _tables_cache[key] = (time.monotonic() + _TABLES_TTL_S, tables)
+
+
+def _clear_tables_cache() -> None:
+    _tables_cache.clear()
+
+
+def _single_table_listing(
+    connector: Any, table: str, schema: str | None
+) -> list[dict[str, Any]] | None:
+    """Validate one table without listing the whole source, when the engine can.
+
+    Returns a one-entry listing for ``schema.table`` if it exists, ``[]`` if it
+    does not, or ``None`` when the connector has no cheap existence check (the
+    caller then lists every table). Only connectors exposing ``has_table`` take
+    this path, and only with an explicit, safe schema.
+    """
+    check = getattr(connector, "has_table", None)
+    if not callable(check) or not schema:
+        return None
+    if not (_safe_identifier(schema) and _safe_identifier(table)):
+        return None
+    return [{"schema": schema, "name": table}] if check(schema, table) else []
+
+
 async def _resolve_connector_and_tables(
     datastore_id: str | None,
     user: dict[str, Any],
     repo: Repo,
     request: Request,
+    *,
+    table: str | None = None,
+    schema: str | None = None,
+    refresh: bool = False,
 ) -> tuple[DuckDBConnector, list[dict[str, Any]], Callable[[], None]]:
     """Return ``(connector, tables, net_cleanup)``.
+
+    For a remote connector the listing comes from a short-lived cache when it
+    can. With a *table* (and *schema*) hint and no cached listing, a connector
+    with a cheap existence check validates just that table, so ``tables`` may
+    then hold only that one entry.
 
     Works for demo (``None`` / ``__demo__``) and real connectors.  ``net_cleanup``
     tears down any ephemeral bridge tunnel and MUST be called by the caller in a
@@ -527,15 +565,15 @@ async def _resolve_connector_and_tables(
         return connector, tables, _noop
 
     org_id = await _resolve_org_id(str(user["id"]), repo, request)
-    ds = await repo.get("datastores", org_id, datastore_id)
+    ds = await _get_datastore(repo, org_id, datastore_id)
     if ds is None:
         raise AppError("not_found", f"Datastore {datastore_id!r} not found.", 404)
 
     cfg: dict = dict(ds.get("config") or {})
-    ctype = cfg.get("connector_type") or cfg.get("type") or "duckdb"
+    ctype = datastore_connector_type(cfg)
 
     if ctype == "duckdb":
-        connector = _build_duckdb_connector(cfg)
+        connector = await asyncio.to_thread(_build_duckdb_connector, cfg, org_id)
         tables = await asyncio.to_thread(_introspect_tables_duckdb, connector)
         return connector, tables, _noop
 
@@ -545,8 +583,22 @@ async def _resolve_connector_and_tables(
     # information_schema query used for DuckDB.  The connector only needs to
     # expose ``.execute(plan)`` — every SQL connector does.
     connector, cleanup = await _build_remote_connector(datastore_id, org_id, repo)
+    cache_key = _tables_cache_key(org_id, datastore_id, cfg)
     try:
-        tables = await asyncio.to_thread(_introspect_tables_duckdb, connector)
+        cached = None if refresh else _tables_cache_get(cache_key)
+        if cached is not None:
+            tables = cached
+        else:
+            single = (
+                await asyncio.to_thread(_single_table_listing, connector, table, schema)
+                if table is not None
+                else None
+            )
+            if single is not None:
+                tables = single
+            else:
+                tables = await asyncio.to_thread(_introspect_tables_duckdb, connector)
+                _tables_cache_put(cache_key, tables)
     except BaseException:
         # Introspection failed — release the tunnel now; no caller will get the
         # cleanup handle back through the raised exception.
@@ -596,6 +648,7 @@ async def _browse_connector(
     user: dict[str, Any],
     repo: Repo,
     request: Request,
+    **hints: Any,
 ) -> AsyncIterator[tuple[DuckDBConnector, list[dict[str, Any]]]]:
     """Yield ``(connector, tables)`` and always release the bridge tunnel.
 
@@ -604,7 +657,7 @@ async def _browse_connector(
     request, on both the success and the error path.
     """
     connector, tables, cleanup = await _resolve_connector_and_tables(
-        datastore_id, user, repo, request
+        datastore_id, user, repo, request, **hints
     )
     try:
         yield connector, tables
@@ -620,7 +673,7 @@ async def _browse_connector(
 _TABLE_LIST_SENTINEL = "tables"  # distinguishes literal "tables" from a UUID
 
 
-@router.get("/data/tables")
+@router.get("/data/tables", dependencies=[Depends(require_raw_data_read)])
 async def list_demo_tables(
     user: dict[str, Any] = Depends(current_user),
 ) -> dict[str, Any]:
@@ -630,15 +683,21 @@ async def list_demo_tables(
     return {"tables": tables, "datastore_id": None}
 
 
-@router.get("/data/{datastore_id}/tables")
+@router.get("/data/{datastore_id}/tables", dependencies=[Depends(require_raw_data_author)])
 async def list_tables(
     datastore_id: str,
     request: Request,
+    refresh: bool = Query(default=False),
     user: dict[str, Any] = Depends(current_user),
     repo: Repo = Depends(get_repo),
 ) -> dict[str, Any]:
-    """List tables (and schemas) for the given connector via introspection."""
-    async with _browse_connector(datastore_id, user, repo, request) as (_conn, tables):
+    """List tables (and schemas) for the given connector via introspection.
+
+    Remote listings are cached for a few minutes; ``refresh=true`` re-lists.
+    """
+    async with _browse_connector(
+        datastore_id, user, repo, request, refresh=refresh
+    ) as (_conn, tables):
         return {"tables": tables, "datastore_id": datastore_id}
 
 
@@ -648,7 +707,7 @@ async def list_tables(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/data/tables/{table}/columns")
+@router.get("/data/tables/{table}/columns", dependencies=[Depends(require_raw_data_read)])
 async def list_demo_columns(
     table: str,
     user: dict[str, Any] = Depends(current_user),
@@ -670,7 +729,7 @@ async def list_demo_columns(
     }
 
 
-@router.get("/data/{datastore_id}/tables/{table}/columns")
+@router.get("/data/{datastore_id}/tables/{table}/columns", dependencies=[Depends(require_raw_data_author)])
 async def list_columns(
     datastore_id: str,
     table: str,
@@ -680,7 +739,9 @@ async def list_columns(
     repo: Repo = Depends(get_repo),
 ) -> dict[str, Any]:
     """Return column names + types for a table in the given connector."""
-    async with _browse_connector(datastore_id, user, repo, request) as (connector, tables):
+    async with _browse_connector(
+        datastore_id, user, repo, request, table=table, schema=schema
+    ) as (connector, tables):
         known = {t["name"] for t in tables}
         if table not in known:
             raise AppError("not_found", f"Table {table!r} not found in datastore {datastore_id!r}.", 404)
@@ -692,9 +753,7 @@ async def list_columns(
             if datastore_id != _DEMO_CONNECTOR_ID
             else None
         )
-        ctype = (
-            (cfg.get("connector_type") or cfg.get("type") or "duckdb") if cfg else "duckdb"
-        )
+        ctype = datastore_connector_type(cfg)
 
         # Non-DuckDB connectors (postgres/bigquery/snowflake/…): derive columns from a
         # zero-row Arrow probe through the resolved connector.  Remote SQL sources are
@@ -758,7 +817,7 @@ def _rows_response(arrow_table: "pa.Table", fmt: str):
     )
 
 
-@router.get("/data/tables/{table}/rows")
+@router.get("/data/tables/{table}/rows", dependencies=[Depends(require_raw_data_read)])
 async def get_demo_rows(
     table: str,
     limit: int = Query(default=500, ge=1, le=5000),
@@ -779,7 +838,7 @@ async def get_demo_rows(
     return await asyncio.to_thread(_rows_response, arrow_table, format)
 
 
-@router.get("/data/{datastore_id}/tables/{table}/rows")
+@router.get("/data/{datastore_id}/tables/{table}/rows", dependencies=[Depends(require_raw_data_author)])
 async def get_rows(
     datastore_id: str,
     table: str,
@@ -792,7 +851,9 @@ async def get_rows(
     repo: Repo = Depends(get_repo),
 ):
     """Fetch rows from a connector table (Arrow IPC, or JSON via format=json)."""
-    async with _browse_connector(datastore_id, user, repo, request) as (connector, tables):
+    async with _browse_connector(
+        datastore_id, user, repo, request, table=table, schema=schema
+    ) as (connector, tables):
         known = {t["name"] for t in tables}
         if table not in known:
             raise AppError("not_found", f"Table {table!r} not found in datastore {datastore_id!r}.", 404)
@@ -864,7 +925,7 @@ async def _datastore_cfg(
     if datastore_id is None or datastore_id == _DEMO_CONNECTOR_ID:
         return None
     org_id = await _resolve_org_id(str(user["id"]), repo, request)
-    ds = await repo.get("datastores", org_id, datastore_id)
+    ds = await _get_datastore(repo, org_id, datastore_id)
     if ds is None:
         return None
     cfg = ds.get("config")
@@ -917,12 +978,12 @@ async def _resolve_writable_connector(
         )
 
     org_id = await _resolve_org_id(str(user["id"]), repo, request)
-    ds = await repo.get("datastores", org_id, datastore_id)
+    ds = await _get_datastore(repo, org_id, datastore_id)
     if ds is None:
         raise AppError("not_found", f"Datastore {datastore_id!r} not found.", 404)
 
     cfg: dict = dict(ds.get("config") or {})
-    ctype = cfg.get("connector_type") or cfg.get("type") or "duckdb"
+    ctype = datastore_connector_type(cfg)
     if ctype != "duckdb":
         raise AppError(
             "not_supported",
@@ -936,7 +997,7 @@ async def _resolve_writable_connector(
             409,
         )
 
-    connector = await asyncio.to_thread(_build_writable_duckdb_connector, cfg)
+    connector = await asyncio.to_thread(_build_writable_duckdb_connector, cfg, org_id)
     tables = await asyncio.to_thread(_introspect_tables_duckdb, connector)
     known = {t["name"] for t in tables}
     if table not in known:
@@ -970,23 +1031,15 @@ async def _resolve_writable_connector(
     )
 
 
-def _build_writable_duckdb_connector(cfg: dict[str, Any]) -> DuckDBConnector:
+def _build_writable_duckdb_connector(cfg: dict[str, Any], org_id: str | None = None) -> DuckDBConnector:
     """Build a DuckDB connector opened READ-WRITE for DML.
 
-    Only an on-disk DuckDB file (``database`` / ``path`` that is a real local
-    path, not ``:memory:`` / ``s3://``) yields a write-capable connector.  An
-    in-memory / view-only config produces a connector with no native tables,
-    so the writability gate downstream rejects every table on it.
+    Only an on-disk DuckDB file in a server-managed directory yields a
+    write-capable connector.  An in-memory / view-only config produces a
+    connector with no native tables, so the writability gate downstream
+    rejects every table on it.
     """
-    db_path = cfg.get("database") or cfg.get("path")
-    if db_path and db_path != ":memory:" and not str(db_path).startswith("s3://"):
-        import duckdb as _duckdb
-
-        conn = _duckdb.connect(database=db_path, read_only=False)
-        return DuckDBConnector(conn)
-    # No writable local store: fall back to the standard (view) builder so the
-    # table list resolves; the writability gate will then reject the table.
-    return _build_duckdb_connector(cfg)
+    return DuckDBConnector(connect_duckdb_datastore(cfg, org_id, read_only=False))
 
 
 def _validate_columns(

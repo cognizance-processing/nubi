@@ -14,6 +14,114 @@ Conventions:
 
 ### Added
 
+- **Chart palette presets.** Charts get a **Theme palette** dropdown (Display
+  section): **App theme** (unchanged default) or **Palette 1** to **Palette 16**,
+  stored as `config.palettePreset`. A custom palette with at least one valid
+  colour still wins, then the preset, then the app theme. It applies to every chart that draws from the
+  series palette (bar, pie, line, scatter and so on), and the setting is kept
+  when you switch chart type. Five types have no dropdown and ignore a saved
+  preset, where it would only partly apply: waterfall and candlestick (up/down
+  colours mean gain/loss), gauge (own arc colours and theme bands), heatmap
+  (value colour ramp) and map (two-colour low/high scale).
+  Server-rendered exports use the same preset and custom colours, and now honour
+  **Colour by category** on single-series bars. With **App theme**, PDF and
+  thumbnail colours may still differ slightly from the app, as before. Box
+  plots now fill with a light tint of the first palette colour in both the app
+  and exports. Some presets include very light colours (for example in
+  Palettes 1, 7 and 10) that show up poorly on light backgrounds and in exports.
+- **Donut hole size.** Donut charts get a **Hole size** slider (Display section)
+  stored as `config.donutHolePercent`: the hole's diameter as a percentage of the
+  ring, 0 to 95, on the same scale as ApexCharts `plotOptions.pie.donut.size`.
+  Unset keeps the current ring. Server-rendered (static) exports follow the same
+  setting.
+- **Self-service password reset.** **Forgot password?** on the sign-in page now
+  works: it emails a single-use link (30 minutes, at most three usable at a time)
+  that opens a page to choose a new password. New endpoints
+  `POST /auth/forgot-password` and `POST /auth/reset-password`. A reset signs the
+  account out everywhere and revokes its API keys and connected apps; bridge
+  tokens and tunnels are not touched. Accounts that sign in with Google and have
+  no password get no link. Needs `SMTP_HOST` (and `SMTP_FROM`). **Apply
+  migrations 0034 and 0035 before starting the new API.**
+- **Email allow-list.** `EMAIL_ALLOWED_PURPOSES` limits which kinds of email an
+  environment really sends: `password_reset`, `report`, `invoice` and `org_invite`,
+  comma-separated. Empty, the default, sends all of them as before. With
+  `password_reset` alone, reset links go out but report runs, report flow steps
+  and invoices send nothing.
+- **Org invite emails.** Inviting a teammate (or re-inviting after expiry) now emails
+  the accept link (`{FRONTEND_URL}/invite/{token}`) in the background, as email
+  purpose `org_invite`. `POST /orgs/{id}/invites` returns `email_queued`: true
+  when a send was queued with a real mail transport, which does not confirm
+  delivery. Settings → Members says whether an email went out or the link must
+  be shared by hand. **Hosted environments that set
+  `EMAIL_ALLOWED_PURPOSES=password_reset` must add `org_invite` to send invites.**
+- **Invite email limits.** Invite emails are capped: one per address per org
+  every `NUBI_INVITE_EMAIL_COOLDOWN_MINUTES` (10), and per hour
+  `NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR` (20) per inviter and
+  `NUBI_RATELIMIT_INVITE_EMAILS_PER_ORG_HOUR` (50) per org. Over a cap the invite
+  is still created but no email is sent;
+  `POST /orgs/{id}/invites` returns `email_queued: false` with
+  `email_skipped: "cooldown"` or `"limit"` (`"off"` when email is off for
+  invites), and Settings → Members says to copy the link. The caps use the
+  rate limiter (Redis when configured) and apply only while
+  `NUBI_RATELIMIT_ENABLED` is on; keep it on in hosted environments.
+- **No duplicate invites.** `POST /orgs/{id}/invites` now returns 409
+  `already_invited` for an address that already has an unexpired pending
+  invite, instead of silently replacing its link (which broke the link already
+  sent). Use that invite's Send email again or Copy link, or revoke it first to
+  change the role. Expired pending invites are still refreshed in place (new
+  link, 14 more days), which is what **Resend** does. Settings → Members warns
+  before submitting when the address is already invited or already a member.
+- **Send an invite email again.** `POST /orgs/{id}/invites/{inviteId}/send-email`
+  (owner or admin) emails a pending, unexpired invite's current link again,
+  without changing its token or expiry, and returns `email_queued` /
+  `email_skipped` under the usual invite email limits. Settings → Members adds
+  **Send email again** next to **Copy link**. Invite emails now state the real
+  expiry date instead of "within 14 days".
+- **Invite link endpoint.** `GET /orgs/{id}/invites/{inviteId}/link` (owner or
+  admin) returns a pending invite's current link token without changing it.
+- **HTML transactional email.** Password-reset and org-invite emails are now
+  sent as multipart HTML + plain text: a branded card with the Nubi logo
+  (attached inline, so it does not depend on a public URL) and a button, plus
+  the same plain-text body as before for clients that do not show HTML. Invites
+  now read "as an admin" / "as a member". Nubi Cloud invoice emails (amount due
+  and paid receipt) use the same card: a summary of the totals, a note that
+  the PDF is attached and a **View billing** button to `{FRONTEND_URL}/billing`.
+  The PDF attachment, subjects and plain-text body are unchanged. Scheduled
+  report jobs and `report_send` flow steps use the same card too: a "Your
+  report is ready" heading, the job's body text (escaped, line breaks kept), a
+  note naming the `report.csv` / `report.pdf` attachment and an **Open
+  dashboard** button to `{FRONTEND_URL}/d/{board_id}`. Their subject,
+  attachment and any job-set body are unchanged; a report with no body now
+  says `Here is your scheduled Nubi report for "<board name>".` in both the
+  plain-text and HTML parts instead of sending a blank plain-text part. If the
+  HTML cannot be built,
+  invoice and report emails still go out as plain text with the attachment.
+- **Alert emails use the HTML card and are really sent.** Flow-run alerts
+  (flows with alerts turned on, plus direct `notify_alert` callers), sent to
+  `ALERT_EMAIL_RECIPIENT` and the org's email integration, are now multipart HTML + plain text: a heading such as
+  "Flow run failed", the name, status, run ID and org, the error (escaped,
+  first 500 characters) and an **Open flows** button to `{FRONTEND_URL}/flows`.
+  The subject is now `[Nubi Alert] <kind> <status>: <name>` (for example
+  `[Nubi Alert] Flow run failed: My Flow`), and the plain-text part and the
+  `alert.txt` attachment are a matching plain summary (headline, name, status,
+  run ID, org, error and the flows link) instead of the chat-style text with
+  emoji codes and `*bold*`. A `chart.png` is still attached when given. If the
+  HTML cannot be built the alert still goes out as plain text. Alert emails were previously always handed to the
+  no-op `NullSender`; they now use the SMTP settings with the new `alert`
+  purpose, so a deployment with `SMTP_HOST` and an alert recipient starts
+  receiving them. List purposes in `EMAIL_ALLOWED_PURPOSES` without `alert`
+  to keep them off. Flow-run alerts also reach the org's email integration
+  again (the run's org was not passed when resolving channels, so they went
+  nowhere). An address set both as `ALERT_EMAIL_RECIPIENT` and on the org's
+  email integration gets one email per alert, not two. Watch and
+  `notify_event` emails are unchanged.
+- **Gauge arc colours.** The chart inspector's gauge settings gain an **Arc
+  gradient** toggle with **Start** / **End** colours (low→high), or a single
+  **Arc color** when off, plus an **Arc ends** control (Auto / Flat / Round).
+  Stored as optional `widget.config` keys (`gaugeArcGradient`,
+  `gaugeArcStart`, `gaugeArcEnd`, `gaugeArcColor`, `gaugeArcCaps`) and
+  honoured by both needle and ring styles in-app, in embeds and in static
+  exports. Unset keys keep the existing look.
 - **LiteLLM multi-provider AI + token-passthrough billing.** `LiteLLMProvider`
   is now the primary completion path for Anthropic/OpenAI/Gemini (`litellm`
   is a real dependency, not optional) — every metered call is priced via
@@ -62,8 +170,74 @@ Conventions:
   `app/queries/sql_table_columns.py` and `app/queries/query_graph.py`, so
   those host features are unaffected.
 
+### Changed
+
+- **Custom palette on single-series charts.** In the app, single-series bar,
+  line/area, scatter/bubble, boxplot and fan charts, and the ring gauge, now draw
+  in a widget's own **Custom palette** (first colour) instead of always using
+  the theme accent. Server-rendered exports already did this, so a saved widget
+  with a custom palette can change colour in the app to match its export.
+- **Export and thumbnail cache.** Stored renders now also refresh when the
+  palette presets or the renderer's colour helpers change.
+- **SMTP certificates are verified.** Outbound email (reports, invoices, password
+  resets) now checks the mail server's TLS certificate. For a relay with a
+  self-signed certificate set `SMTP_TLS_VERIFY=false`.
+- **Exported donuts match the live chart.** Server-rendered (static export) donuts used
+  a thinner, smaller ring than the dashboard (40%/65% radii); they now use the
+  same 48%/72% ring.
+
+### Security
+
+- **Access tokens end with the password.** An access token issued before the
+  account's password was reset (or cleared by a first Google sign-in) is refused.
+  Requests that change something check the database; reads on other API workers
+  can lag by up to `AUTH_CACHE_TTL_SECONDS`.
+- **Sign-in, session refresh, API-key creation and connected-app approval are
+  serialised with a password reset**, so none can leave behind a session, key or
+  grant the reset did not revoke.
+
 ### Fixed
 
+- **Dual-axis line/area with one custom colour.** When `config.palette` has a
+  single entry, the second Y-axis series no longer reuses that colour; it uses
+  the theme's second series colour so Y and Y2 stay distinct.
+- **Invalid custom palette in the live app.** Values in **Custom palette** that
+  are not safe colours no longer block a **Theme palette** preset in the
+  dashboard (matching export behaviour).
+- **Server-side render entry.** The SSR script now still runs when the repo is
+  reached through a symlinked or junctioned path, instead of exiting with no
+  output (blank exports and thumbnails).
+- **Horizontal bar charts export horizontally.** A bar chart with
+  **Orientation: horizontal** drew vertical bars in PDF/SVG exports and
+  thumbnails; it now matches the dashboard (categories down the side), for
+  plain, colour-by-category and grouped bars. Legacy `hbar` widgets render
+  through the same path and now honour `encoding.color` too.
+- **Donut/pie centre label now sits in the middle of the ring** (it was slightly
+  high, by an amount that varied with tile height). It stays centred at any hole size.
+- **Invite Copy link after refresh.** Settings → Members → **Copy link** now
+  copies the invite's existing link instead of quietly making a new one (which
+  broke any link already shared). If the browser blocks the clipboard, the link
+  is shown to copy by hand instead of an error.
+- **Expired invites.** Pending invites past their 14 days are marked **Expired**
+  (with the date) in Settings → Members, and **Resend** replaces **Copy link**:
+  it re-invites the same address and role with a fresh 14-day link and email
+  (subject to the invite email limits).
+- **Readable gauge scale labels.** A needle gauge's arc numbers no longer show
+  raw floats such as `16.6666666667` when the tick count doesn't divide the
+  range evenly. They are rounded to suit the tick spacing, or follow a new
+  **Scale value format** setting (`config.yAxis.format`). On a gauge, Percent
+  treats a 0–100 scale as already out of 100.
+- **Gauge style switch.** Switching a dashboard gauge from **Ring** back to
+  **Needle** no longer leaves a full-circle ring with no needle or axis labels
+  until a page refresh. The two styles now redraw from scratch when switched,
+  and the needle spells out its own angles, pointer, ticks and labels. Clicking
+  **Reset to theme** after setting an arc colour also restores the default
+  needle colour right away.
+- **Gauge exports match the app.** The static-export renderer
+  (`scripts/render/echarts-ssr.mjs`) now reads a gauge's scale from
+  `config.yAxis.min/max` (then legacy `props.min/max`, `config.min/max`,
+  0..100), the same order the in-app renderer uses, instead of guessing
+  `value × 1.5`. The default needle also draws the same three theme bands.
 - **Postgres connector Test and queries.** `PostgresConnector` (also used for
   Redshift, CockroachDB and Cloud SQL) now imports `adbc_driver_postgresql.dbapi`
   explicitly — the connector Test and every query failed with "module
@@ -82,6 +256,16 @@ Conventions:
 
 ### Changed
 
+- **Faster boards: load what is on screen, remember recent results.** On the
+  board view, tables, charts, pivots and KPI/metric tiles now wait until they
+  are within ~600px of the screen before they mount and run their query
+  (filters, text, images and the editor canvas are unchanged). Successful
+  widget results and filter option lists are remembered in the browser for 10
+  minutes, keyed by user, workspace, query, params, filters, limit and the
+  board refresh tick, so returning to a tab is instant; identical in-flight
+  requests share one call. Failed results are never kept; saving a query and
+  logging out clear the memory; the query editor never uses it. Whole-board
+  PNG/PDF export loads every deferred widget first.
 - Doc/comment consistency pass so alert-delivery descriptions across
   `notify`, `chat`, `flows`, and `ai/watch` reflect the email-only reality.
 

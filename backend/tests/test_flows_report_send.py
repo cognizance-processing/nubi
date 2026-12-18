@@ -166,6 +166,23 @@ class TestHandleCsv:
 
         assert sender.sent[0]["attachment_name"] == "report.csv"
 
+    def test_html_links_to_board(self):
+        """The HTML part carries an Open dashboard link to /d/<board_id>."""
+        board = _make_board()
+        sender = NullSender()
+        config = {
+            "board_id": board["id"],
+            "org_id": board["org_id"],
+            "format": "csv",
+            "recipients": ["a@x.com"],
+        }
+        with _patch_board(board):
+            with patch("app.jobs.report.get_default_sender", return_value=sender):
+                report_send_handle(config, _ctx(), claims={})
+
+        assert f'/d/{board["id"]}"' in sender.sent[0]["html"]
+        assert sender.sent[0]["subject"].startswith("Nubi Report: ")
+
     def test_result_shape(self):
         """Return dict must carry all expected keys."""
         board = _make_board()

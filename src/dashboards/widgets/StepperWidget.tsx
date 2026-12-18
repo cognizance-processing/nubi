@@ -39,12 +39,19 @@
  * rebuilt. Cross-filter still works in this mode; only the stepping does not
  * apply, so no StepperProvider is installed.
  *
+ * One at a time, a step's table with `props.autoHeight` sizes the whole tile on
+ * a board grid: the stepper reports the table's height plus its own heading
+ * and step bar (see grid/reflow.ts). A step that does not fit (a chart, or a
+ * table without the option) gives the tile back its saved height. All at once,
+ * children keep filling their share of the tile.
+ *
  * Children are full widget specs and are rendered through `renderChild`, which
  * SpecRenderer supplies — that keeps the recursion out of this module and avoids
  * a circular import.
  */
 
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { WidgetFitContext } from '../WidgetFitContext.js'
 import { styleToCss } from '../widgetHtml.js'
 import { StepperProvider } from '../StepperContext.jsx'
 import { useSetVariable } from '../VariableStore.jsx'
@@ -93,6 +100,30 @@ export default function StepperWidget({ widget, renderChild }) {
     setActive((current) => clampStep(current + 1, steps.length))
   }, [steps.length])
 
+  // One at a time: the active step's fit report becomes this tile's, with the
+  // heading and step bar (everything above the step's box) added.
+  const parentFit = useContext(WidgetFitContext)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const stepBoxRef = useRef<HTMLDivElement | null>(null)
+  const stepFit = useCallback((_childId: string, px: number | null, grow = true) => {
+    if (!parentFit || !widget?.id) return
+    if (px == null) { parentFit(widget.id, null); return }
+    const root = rootRef.current
+    const box = stepBoxRef.current
+    if (!root || !box) return
+    parentFit(widget.id, Math.ceil(px + root.offsetHeight - box.offsetHeight), grow)
+  }, [parentFit, widget?.id])
+
+  // Tables and steppers report a height or null themselves; for any other step
+  // (and in 'all' mode) the tile goes back to its saved height. A table step
+  // keeps the last height until it reports, so the tile does not jump while
+  // the step loads.
+  const activeType = steps[Math.min(active, Math.max(steps.length - 1, 0))]?.widget?.type
+  const stepReports = !showAll && (activeType === 'table' || activeType === 'stepper')
+  useLayoutEffect(() => {
+    if (parentFit && widget?.id && !stepReports) parentFit(widget.id, null)
+  }, [parentFit, widget?.id, stepReports])
+
   if (steps.length === 0) {
     return (
       <div className="flex items-center justify-center h-full px-4 text-sm text-muted">
@@ -134,7 +165,9 @@ export default function StepperWidget({ widget, renderChild }) {
               >
                 {caption(step)}
                 <div className="flex-1 min-h-0 min-w-0">
-                  {renderChild ? renderChild(step.widget) : null}
+                  <WidgetFitContext.Provider value={null}>
+                    {renderChild ? renderChild(step.widget) : null}
+                  </WidgetFitContext.Provider>
                 </div>
               </div>
             ))}
@@ -158,7 +191,9 @@ export default function StepperWidget({ widget, renderChild }) {
             >
               {caption(step)}
               <div className="flex-1 min-h-0 min-w-0">
-                {renderChild ? renderChild(step.widget) : null}
+                <WidgetFitContext.Provider value={null}>
+                  {renderChild ? renderChild(step.widget) : null}
+                </WidgetFitContext.Provider>
               </div>
             </div>
           ))}
@@ -249,6 +284,7 @@ export default function StepperWidget({ widget, renderChild }) {
 
   return (
     <div
+      ref={rootRef}
       className={cx(
         'flex flex-col w-full h-full min-h-0',
       )}
@@ -261,10 +297,12 @@ export default function StepperWidget({ widget, renderChild }) {
         )}
       >
         {stepBar}
-        <div className="flex-1 min-h-0 min-w-0">
-          <StepperProvider advance={advance}>
-            {renderChild ? renderChild(activeStep.widget) : null}
-          </StepperProvider>
+        <div ref={stepBoxRef} className="flex-1 min-h-0 min-w-0">
+          <WidgetFitContext.Provider value={parentFit ? stepFit : null}>
+            <StepperProvider advance={advance}>
+              {renderChild ? renderChild(activeStep.widget) : null}
+            </StepperProvider>
+          </WidgetFitContext.Provider>
         </div>
       </div>
     </div>

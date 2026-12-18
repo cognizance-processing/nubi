@@ -69,6 +69,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.responses import FileResponse
 
 from app.config import get_settings
+from app.static_assets import LargeAssetStaticFiles
 from app.db import close_db, fetchrow, init_db
 from app.errors import register_handlers
 from app.middleware.audit import register_audit_middleware
@@ -181,6 +182,11 @@ api_router.include_router(secrets_router)
 from app.routes.features import router as features_router  # noqa: E402
 
 api_router.include_router(features_router)
+
+# Shell bootstrap (orgs + projects + environments + features in one response).
+from app.routes.bootstrap import router as bootstrap_router  # noqa: E402
+
+api_router.include_router(bootstrap_router)
 
 # Query authoring tools (validate / complete / schema) — standalone router,
 # included explicitly. Registered before the /{resource} catch-all.
@@ -312,6 +318,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     On shutdown: stop all background tasks, then drain and close the pool.
     """
+    # A production deployment never starts on a placeholder signing secret.
+    from app.config import assert_production_secrets  # noqa: PLC0415
+
+    assert_production_secrets(get_settings())
+
     from app.flows.runtime import start_flow_worker, stop_flow_worker
     from app.health.listener import register_health_listener
     from app.jobs.runtime import start_scheduler, stop_scheduler
@@ -584,6 +595,8 @@ def create_app() -> FastAPI:
         openapi_tags=NUBI_OPENAPI_TAGS,
         docs_url="/docs" if settings.ENV != "production" else None,
         redoc_url="/redoc" if settings.ENV != "production" else None,
+        # The schema lists every route and model; it is a development aid.
+        openapi_url="/openapi.json" if settings.ENV != "production" else None,
         lifespan=lifespan,
     )
 
@@ -631,6 +644,27 @@ def create_app() -> FastAPI:
     # ``request.state.audit_logged = True`` to suppress the duplicate middleware
     # write.  Fail-open: a failed audit write NEVER breaks the response.
     register_audit_middleware(application)
+
+    # ── Browser security headers (CSP, HSTS, nosniff, Referrer-Policy) ───────
+    # The app shell's inline bootstrap script is admitted by hash, computed
+    # from the built index.html (absent in tests/dev → no inline hashes).
+    from app.middleware.security_headers import register_security_headers  # noqa: PLC0415
+
+    _static_dir = os.getenv("STATIC_DIR") or str(Path(__file__).resolve().parents[1] / "dist")
+    register_security_headers(
+        application,
+        index_html=os.path.join(_static_dir, "index.html"),
+        env=settings.ENV,
+    )
+
+    # ── Per-request lookup memo ───────────────────────────────────────────────
+    # One request asks "is this user in this org?" several times while it
+    # resolves the org (four times for a board tile's query); each repeat was a
+    # database round trip. Added last so it wraps everything above. See
+    # app/request_memo.py.
+    from app.request_memo import register_request_memo  # noqa: PLC0415
+
+    register_request_memo(application)
 
     # ── Error handlers ────────────────────────────────────────────────────────
     register_handlers(application)
@@ -715,7 +749,7 @@ def create_app() -> FastAPI:
     if os.path.isdir(static_dir):
         assets_dir = os.path.join(static_dir, "assets")
         if os.path.isdir(assets_dir):
-            application.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+            application.mount("/assets", LargeAssetStaticFiles(directory=assets_dir), name="assets")
 
         index_html = os.path.join(static_dir, "index.html")
 

@@ -275,10 +275,13 @@ def _run_report_job(target: dict[str, Any]) -> tuple[int, str]:
             f"Board {board_id!r} not found (org={org_id!r}).",
             404,
         )
+    # Board name for the default email body when the job sets none.
+    target = {**target, "board_name": board.get("name") or ""}
 
-    # Use the configured email transport: real SMTP when SMTP_HOST is set,
-    # else a NullSender (no delivery) so dev/test/OSS builds still run.
-    sender = get_default_sender()
+    # Use the configured email transport: real SMTP when SMTP_HOST is set and
+    # EMAIL_ALLOWED_PURPOSES allows reports, else a NullSender (no delivery) so
+    # dev/test/OSS builds still run.
+    sender = get_default_sender(purpose="report")
 
     total_sent = 0
 

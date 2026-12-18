@@ -335,7 +335,7 @@ def _tool_generate_sql(
     from app.ai.provider import get_provider  # noqa: PLC0415
     from app.ai.sql import generate_sql  # noqa: PLC0415
 
-    catalog = build_catalog()
+    catalog = build_catalog(claims.get("org"))
     provider = get_provider()
     return generate_sql(
         question=question,
@@ -448,14 +448,17 @@ def _tool_create_query(
         registry_id = _re.sub(r"[^a-z0-9_]", "", display_name.lower().replace(" ", "_")) or "query"
 
     registry = get_query_registry()
-    rq = registry.register(
-        id=registry_id,
-        sql=sql,
-        name=display_name,
-        params=param_objs if param_objs else None,
-        datastore_id=datastore_id,
-        owner_org_id=str(org_id) if org_id else None,
-    )
+    try:
+        rq = registry.register(
+            id=registry_id,
+            sql=sql,
+            name=display_name,
+            params=param_objs if param_objs else None,
+            datastore_id=datastore_id,
+            owner_org_id=str(org_id) if org_id else None,
+        )
+    except ValueError:
+        return {"error": "That query id is already in use; choose another name."}
     return {"id": rq.id, "name": rq.name, "registered": True}
 
 
@@ -490,7 +493,7 @@ def _tool_list_filterable_columns(query_id: str, claims: dict[str, Any]) -> dict
     row, _ = _resolve_query_row(query_id, claims)
     cfg = row.get("config") or {}
     dialect = _dialect_for_datastore(cfg.get("datastore_id"), claims)
-    table_columns = build_catalog()["tables"]
+    table_columns = build_catalog(org_id)["tables"]
     return {
         "columns": filterable_columns(
             cfg.get("sql") or "", dialect=dialect, table_columns=table_columns
@@ -561,7 +564,7 @@ def _tool_add_filter_param(
         return {"ok": False, "applied": False, "reason": f"This query already declares a {param!r} parameter."}
 
     dialect = _dialect_for_datastore(datastore_id, claims)
-    table_columns = build_catalog()["tables"]
+    table_columns = build_catalog(org_id)["tables"]
     result = parameterize_sql(
         original_sql, param=param, column=column, dialect=dialect, subtype=subtype,
         table_columns=table_columns,
@@ -914,7 +917,7 @@ def _tool_list_metrics(claims: dict[str, Any]) -> dict[str, Any]:
     # singleton, so an unfiltered listing hands every other tenant's metric
     # names, measures and dimensions to whoever holds an API key. Shares its
     # implementation with GET /metrics so the two cannot drift.
-    visible = _run_sync(metrics_visible_to_org(list(registry.all()), claims.get("org")))
+    visible = _run_sync(metrics_visible_to_org(registry.for_org(claims.get("org")), claims.get("org")))
     metrics: list[dict[str, Any]] = []
     for m in visible:
         td = m.time_dimension
@@ -973,7 +976,7 @@ def _tool_query_metric(
 
     # ── Resolve the governed metric definition (unknown → structured error) ──
     registry = get_metric_registry()
-    metric = registry.get(metric_id)
+    metric = registry.get(metric_id, claims.get("org"))
     if metric is None:
         return {
             "error": {
@@ -991,7 +994,7 @@ def _tool_query_metric(
     #    (NOT another org's definition / data). RLS on claims["policies"] still
     #    narrows rows below; this is an ADDITIONAL gate on the definition itself.
     org_id = claims.get("org")
-    if metric_id not in SEED_METRIC_IDS:
+    if metric_id not in SEED_METRIC_IDS and registry.owned(metric_id, org_id) is None:
         if not org_id or not _run_sync(metric_belongs_to_org(metric_id, str(org_id))):
             return {
                 "error": {
@@ -1079,7 +1082,7 @@ def _tool_create_dashboard(
     from app.ai.provider import get_provider  # noqa: PLC0415
     from app.dashboards.spec import spec_to_html  # noqa: PLC0415
 
-    catalog = build_catalog()
+    catalog = build_catalog(claims.get("org"))
     provider = get_provider()
     spec = generate_dashboard_spec(question, catalog, provider)
     html_out = spec_to_html(spec)
@@ -1264,6 +1267,10 @@ def _tool_edit_saved_dashboard(
     """
     from app.errors import AppError  # noqa: PLC0415
 
+    from app.auth.roles import require_tool_writer  # noqa: PLC0415
+
+    # Checked here, where the write happens, so no caller can skip it.
+    require_tool_writer(claims)
     if claims.get("kind", "access") != "access":
         raise AppError(
             "insufficient_scope",
@@ -1291,11 +1298,7 @@ def _tool_save_dashboard(
     uses for ``resource="boards"`` — ``repo.create(resource="boards", ...,
     config={"spec": ...})`` — so the result is a real board, listable via
     ``GET /boards`` and openable in the app exactly like one created through
-    the UI. Does NOT go through ``require_writer`` (the route-level
-    editor/owner role gate) since the tool layer has no role in *claims* to
-    check — mirrors ``create_query``'s existing lack of a role gate; the
-    embed-token exclusion below is the security-relevant boundary here (a
-    read-only third-party embed session must never persist a board).
+    the UI. Needs a writer role and a write-capable scope, like the route.
 
     Returns
     -------
@@ -1304,6 +1307,10 @@ def _tool_save_dashboard(
         ``{error: {code, message}}`` / ``{valid: False, issues: [...]}
         without saving anything if *spec* fails validation.
     """
+    from app.auth.roles import require_tool_writer  # noqa: PLC0415
+
+    # Checked here, where the write happens, so no caller can skip it.
+    require_tool_writer(claims)
     from app.dashboards.spec import validate_spec  # noqa: PLC0415
     from app.errors import AppError  # noqa: PLC0415
 
@@ -1453,6 +1460,10 @@ def _tool_update_dashboard(
 
     # Same boundary as save_dashboard: a read-only embed session must never
     # mutate a board.
+    from app.auth.roles import require_tool_writer  # noqa: PLC0415
+
+    # Checked here, where the write happens, so no caller can skip it.
+    require_tool_writer(claims)
     if claims.get("kind", "access") != "access":
         raise AppError(
             "insufficient_scope",
@@ -1511,6 +1522,10 @@ def _tool_delete_dashboard(
 
     # Same boundary as save_/update_dashboard: a read-only embed session must
     # never mutate — least of all destroy — a board.
+    from app.auth.roles import require_tool_writer  # noqa: PLC0415
+
+    # Checked here, where the write happens, so no caller can skip it.
+    require_tool_writer(claims)
     if claims.get("kind", "access") != "access":
         raise AppError(
             "insufficient_scope",
@@ -2439,6 +2454,19 @@ def tool_schemas() -> list[dict[str, Any]]:
     ]
 
 
+#: Tools that create, change or delete something, or author SQL.
+_WRITE_TOOLS: frozenset[str] = frozenset(
+    {
+        "create_query",
+        "add_filter_param",
+        "save_dashboard",
+        "update_dashboard",
+        "delete_dashboard",
+        "upload_image",
+    }
+)
+
+
 def execute_tool(
     name: str,
     arguments: dict[str, Any],
@@ -2472,6 +2500,13 @@ def execute_tool(
     tool = _REGISTRY.get(name)
     if tool is None:
         raise AppError("tool_not_found", f"No tool named {name!r}.", 404)
+
+    # Role + scope gate for every caller of the tool layer (MCP, AI agents):
+    # tools that change state, and ad-hoc SQL, need a writer.
+    if name in _WRITE_TOOLS or (name == "run_query" and arguments.get("sql")):
+        from app.auth.roles import require_tool_writer  # noqa: PLC0415
+
+        require_tool_writer(claims)
 
     # Basic schema validation: check required fields.
     required_fields: list[str] = tool.json_schema.get("required", [])

@@ -66,11 +66,22 @@ _BACKEND_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 _REPO_ROOT = os.path.dirname(_BACKEND_ROOT)
 _ECHARTS_SSR_SCRIPT = os.path.join(_REPO_ROOT, "scripts", "render", "echarts-ssr.mjs")
 _SVG_COMPOSER_SCRIPT = os.path.join(_REPO_ROOT, "scripts", "render", "svg-composer.mjs")
+# Every source whose change can alter a render: this module, both Node entry
+# scripts and the modules echarts-ssr.mjs imports (palette presets, colour
+# sanitising, option scrubbing).
+_RENDERER_SOURCES = (
+    os.path.abspath(__file__),
+    _ECHARTS_SSR_SCRIPT,
+    _SVG_COMPOSER_SCRIPT,
+    os.path.join(_REPO_ROOT, "scripts", "render", "chart-palettes.mjs"),
+    os.path.join(_REPO_ROOT, "scripts", "render", "colors.mjs"),
+    os.path.join(_REPO_ROOT, "scripts", "render", "option-scrub.mjs"),
+)
 
 
 @functools.lru_cache(maxsize=1)
 def renderer_fingerprint() -> str:
-    """Short hash of the renderer's own source (this module + both Node scripts).
+    """Short hash of the renderer's own source (``_RENDERER_SOURCES``).
 
     A stored render is only valid for the renderer that produced it: a palette,
     layout or chart fix changes the picture without changing the board spec.
@@ -78,7 +89,7 @@ def renderer_fingerprint() -> str:
     old renders unreachable instead of serving them indefinitely.
     """
     h = hashlib.sha256()
-    for path in (os.path.abspath(__file__), _ECHARTS_SSR_SCRIPT, _SVG_COMPOSER_SCRIPT):
+    for path in _RENDERER_SOURCES:
         try:
             with open(path, "rb") as fh:
                 h.update(fh.read())

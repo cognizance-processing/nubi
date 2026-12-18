@@ -53,10 +53,17 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import smtplib
+import ssl
 from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
+
+from app.email.templates import inline_images, render_report_email
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -77,10 +84,13 @@ class EmailSender(Protocol):
         to: str,
         subject: str,
         body: str,
-        attachment_name: str,
-        attachment_data: bytes | str,
+        attachment_name: str | None = None,
+        attachment_data: bytes | str | None = None,
+        *,
+        html: str | None = None,
+        inline_images: dict[str, bytes] | None = None,
     ) -> None:
-        """Send one email to *to* with the report as an attachment.
+        """Send one email to *to*, with an attachment when one is given.
 
         Parameters
         ----------
@@ -91,9 +101,17 @@ class EmailSender(Protocol):
         body:
             Plain-text body of the email.
         attachment_name:
-            Filename for the attachment (e.g. ``"report.csv"``).
+            Filename for the attachment (e.g. ``"report.csv"``), or ``None``
+            for a plain message.
         attachment_data:
-            The attachment bytes/str (CSV text or PDF bytes).
+            The attachment bytes/str (CSV text or PDF bytes), or ``None``.
+        html:
+            Optional HTML body. When given, the message is
+            ``multipart/alternative`` with *body* as the ``text/plain`` part.
+        inline_images:
+            PNGs the HTML references as ``cid:<key>``, keyed by Content-ID.
+            Sent inside the message (``multipart/related``) with the HTML part.
+            Ignored without *html*.
         """
         ...
 
@@ -119,8 +137,11 @@ class NullSender:
         to: str,
         subject: str,
         body: str,
-        attachment_name: str,
-        attachment_data: bytes | str,
+        attachment_name: str | None = None,
+        attachment_data: bytes | str | None = None,
+        *,
+        html: str | None = None,
+        inline_images: dict[str, bytes] | None = None,
     ) -> None:
         """Record the send in ``self.sent`` (no actual sending)."""
         self.sent.append(
@@ -130,6 +151,8 @@ class NullSender:
                 "body": body,
                 "attachment_name": attachment_name,
                 "attachment_data": attachment_data,
+                "html": html,
+                "inline_images": inline_images,
             }
         )
 
@@ -137,9 +160,10 @@ class NullSender:
 class SmtpEmailSender:
     """Synchronous SMTP sender implementing the :class:`EmailSender` protocol.
 
-    Used for both scheduled-report emails and billing invoice emails when
+    Used for scheduled-report, billing invoice and password-reset emails when
     ``settings.SMTP_HOST`` is configured.  Stdlib ``smtplib`` only — no
-    external dependencies.
+    external dependencies.  TLS connections verify the server certificate
+    unless ``tls_verify`` is off (self-signed relays).
     """
 
     def __init__(
@@ -150,6 +174,7 @@ class SmtpEmailSender:
         username: str = "",
         password: str = "",
         use_tls: bool = True,
+        tls_verify: bool = True,
         from_addr: str = "",
         from_name: str = "",
         timeout: float = 20.0,
@@ -159,6 +184,7 @@ class SmtpEmailSender:
         self.username = username
         self.password = password
         self.use_tls = use_tls
+        self.tls_verify = tls_verify
         self.from_addr = from_addr
         self.from_name = from_name
         self.timeout = timeout
@@ -168,27 +194,51 @@ class SmtpEmailSender:
         to: str,
         subject: str,
         body: str,
-        attachment_name: str,
-        attachment_data: bytes | str,
+        attachment_name: str | None = None,
+        attachment_data: bytes | str | None = None,
+        *,
+        html: str | None = None,
+        inline_images: dict[str, bytes] | None = None,
     ) -> None:
         msg = EmailMessage()
         msg["Subject"] = subject
         msg["From"] = formataddr((self.from_name or self.from_addr, self.from_addr))
         msg["To"] = to
         msg.set_content(body)
+        if html is not None:
+            msg.add_alternative(html, subtype="html")
+            if inline_images:
+                # alternative(plain, related(html, images...))
+                html_part = msg.get_payload()[-1]
+                for cid, png in inline_images.items():
+                    # A filename so clients that list inline parts don't show "noname".
+                    html_part.add_related(
+                        png, maintype="image", subtype="png", cid=f"<{cid}>",
+                        disposition="inline", filename=f"{cid.split('@', 1)[0]}.png",
+                    )
 
-        data = attachment_data.encode("utf-8") if isinstance(attachment_data, str) else attachment_data
-        maintype, subtype = ("application", "pdf") if attachment_name.endswith(".pdf") else ("application", "octet-stream")
-        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=attachment_name)
+        if attachment_name is not None and attachment_data is not None:
+            data = attachment_data.encode("utf-8") if isinstance(attachment_data, str) else attachment_data
+            maintype, subtype = ("application", "pdf") if attachment_name.endswith(".pdf") else ("application", "octet-stream")
+            msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=attachment_name)
 
         if self.port == 465:
-            with smtplib.SMTP_SSL(self.host, self.port, timeout=self.timeout) as srv:
+            with smtplib.SMTP_SSL(
+                self.host, self.port, timeout=self.timeout, context=self._tls_context()
+            ) as srv:
                 self._auth_and_send(srv, msg)
         else:
             with smtplib.SMTP(self.host, self.port, timeout=self.timeout) as srv:
                 if self.use_tls:
-                    srv.starttls()
+                    srv.starttls(context=self._tls_context())
                 self._auth_and_send(srv, msg)
+
+    def _tls_context(self) -> ssl.SSLContext:
+        context = ssl.create_default_context()
+        if not self.tls_verify:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        return context
 
     def _auth_and_send(self, srv: smtplib.SMTP, msg: EmailMessage) -> None:
         if self.username:
@@ -196,12 +246,31 @@ class SmtpEmailSender:
         srv.send_message(msg)
 
 
-def get_default_sender(settings: Any | None = None) -> EmailSender:
-    """Return the configured email transport.
+#: What each outbound email is for. Every ``get_default_sender`` call names one,
+#: and ``EMAIL_ALLOWED_PURPOSES`` can limit an environment to some of them.
+EMAIL_PURPOSES: frozenset[str] = frozenset({"password_reset", "report", "invoice", "org_invite", "alert"})
+
+
+def allowed_email_purposes(settings: Any) -> frozenset[str] | None:
+    """Parse ``EMAIL_ALLOWED_PURPOSES``. ``None`` means every purpose is allowed."""
+    raw = (getattr(settings, "EMAIL_ALLOWED_PURPOSES", "") or "").strip()
+    if not raw:
+        return None
+    return frozenset(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
+def get_default_sender(settings: Any | None = None, *, purpose: str = "") -> EmailSender:
+    """Return the configured email transport for one kind of email.
 
     ``SmtpEmailSender`` when ``SMTP_HOST`` is set, otherwise a ``NullSender``
     (no real delivery — reports/invoices are still generated and recorded, so
     OSS builds and tests with no mail server keep working).
+
+    *purpose* says what the email is for (one of ``EMAIL_PURPOSES``). When
+    ``EMAIL_ALLOWED_PURPOSES`` is set, only the purposes it lists get the real
+    transport; any other purpose, or none, gets a ``NullSender``. A hosted
+    environment can then send password resets without ever delivering reports
+    or invoices.
     """
     if settings is None:
         from app.config import get_settings  # noqa: PLC0415
@@ -210,6 +279,14 @@ def get_default_sender(settings: Any | None = None) -> EmailSender:
 
     host = (getattr(settings, "SMTP_HOST", "") or "").strip()
     if not host:
+        return NullSender()
+
+    allowed = allowed_email_purposes(settings)
+    if allowed is not None and (purpose or "").strip().lower() not in allowed:
+        logger.info(
+            "email not sent: purpose %r is not in EMAIL_ALLOWED_PURPOSES",
+            purpose or "(none)",
+        )
         return NullSender()
 
     from_addr = (
@@ -223,6 +300,7 @@ def get_default_sender(settings: Any | None = None) -> EmailSender:
         username=(getattr(settings, "SMTP_USERNAME", "") or "").strip(),
         password=getattr(settings, "SMTP_PASSWORD", "") or "",
         use_tls=bool(getattr(settings, "SMTP_USE_TLS", True)),
+        tls_verify=bool(getattr(settings, "SMTP_TLS_VERIFY", True)),
         from_addr=from_addr,
         from_name=(getattr(settings, "COMPANY_NAME", "") or "Nubi").strip(),
     )
@@ -281,7 +359,7 @@ def _iter_widget_tables(board: dict[str, Any], params: dict[str, Any]):
     stay on the canonical planner path (named params are NEVER string-concat'd
     into SQL).
     """
-    from app.queries.registry import get_query_registry
+    from app.queries.registry import registered_query_for_org
     from app.connectors import planner
     from app.connectors.duckdb_conn import DuckDBConnector
     from app.errors import AppError
@@ -295,7 +373,6 @@ def _iter_widget_tables(board: dict[str, Any], params: dict[str, Any]):
     if not widgets:
         return
 
-    registry = get_query_registry()
     connector = DuckDBConnector()
     placeholder_re = _re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
 
@@ -307,7 +384,8 @@ def _iter_widget_tables(board: dict[str, Any], params: dict[str, Any]):
             yield widget_id, None, f"(no query_id for widget {widget_id!r})"
             continue
 
-        rq = registry.get(query_id)
+        # Org-scoped: a board's report only reads its own organisation's queries.
+        rq = registered_query_for_org(query_id, board.get("org_id"))
         if rq is None:
             yield widget_id, None, f"query_id={query_id!r} not found in registry — skipped"
             continue
@@ -514,6 +592,30 @@ def send_report(
     body: str = target.get("body", "")
     fmt: str = target.get("format", "csv")
     attachment_name = f"report.{fmt}"
+    if not body.strip():
+        # No job body: one short line so the plain part is never blank and
+        # both parts say the same thing.
+        body = default_report_body(target.get("board_name"))
+
+    # The HTML part is a nicety: if it cannot be built, still send the plain
+    # text + attachment rather than dropping the report email.
+    html: str | None = None
+    images: dict[str, bytes] | None = None
+    if recipients:
+        try:
+            html = render_report_email(
+                subject=subject,
+                body_plain=body,
+                fmt=fmt,
+                dashboard_url=_dashboard_url(target.get("board_id")),
+            )
+            images = inline_images()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Report email HTML render failed, sending plain text board=%s recipients=%d: %s",
+                target.get("board_id"), len(recipients), exc,
+            )
+            html = images = None
 
     for recipient in recipients:
         sender.send(
@@ -522,9 +624,30 @@ def send_report(
             body=body,
             attachment_name=attachment_name,
             attachment_data=rendered,
+            html=html,
+            inline_images=images,
         )
 
     return len(recipients)
+
+
+def default_report_body(board_name: Any = None) -> str:
+    """Plain body used when a report job/flow step sets no ``body``."""
+    name = str(board_name or "").strip()
+    return f'Here is your scheduled Nubi report for "{name}".' if name else "Here is your scheduled Nubi report."
+
+
+def _dashboard_url(board_id: Any) -> str | None:
+    """``FRONTEND_URL/d/<board_id>``, or ``None`` without a board id or base URL."""
+    if not board_id:
+        return None
+    try:
+        from app.config import get_settings  # noqa: PLC0415
+
+        base = str(getattr(get_settings(), "FRONTEND_URL", "") or "").strip().rstrip("/")
+    except Exception:  # noqa: BLE001
+        return None
+    return f"{base}/d/{quote(str(board_id), safe='')}" if base else None
 
 
 # ---------------------------------------------------------------------------

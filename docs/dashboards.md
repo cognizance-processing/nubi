@@ -293,25 +293,25 @@ The trail resets on reload; a drill path describes one viewing session.
 
 The chart widget renders 17 types via Apache ECharts, all reading from Arrow columns streamed from the query engine. Pick the type from the icon grid in **Configure → Chart type**; the encoding fields below it change to match.
 
-| Type            | Required columns                    | Optional                   | Best for                                          |
-| --------------- | ----------------------------------- | -------------------------- | ------------------------------------------------- |
-| **Bar**         | X (category), Y (value)             | Group/color                | Comparing discrete categories                     |
-| **Line**        | X, Y                                | Y2 (secondary axis), color | Trends over time; continuous data                 |
-| **Area**        | X, Y                                | color                      | Cumulative totals; stacked proportions            |
-| **Scatter**     | X, Y                                | color                      | Correlation; outlier detection                    |
-| **Bubble**      | X, Y                                | Size, color                | Three variables at once (size = magnitude)        |
-| **Pie**         | Category, Value                     | —                          | Part-to-whole with few slices (≤ 8)               |
-| **Donut**       | Category, Value                     | —                          | Part-to-whole; center space for a label           |
-| **Sankey**      | Source, Target, Value               | —                          | Flows between stages or nodes                     |
-| **Funnel**      | Stage/label, Value                  | —                          | Conversion funnels; drop-off by step              |
-| **Waterfall**   | Category, Delta (change)            | —                          | Running total of increments/decrements (a bridge) |
-| **Treemap**     | Name, Size (value)                  | Group                      | Hierarchical part-to-whole with many items        |
-| **Heatmap**     | X, Y, Value                         | —                          | Two-dimensional density; calendar views           |
-| **Radar**       | Indicator, Value                    | Series/group               | Comparing several metrics across dimensions       |
-| **Box Plot**    | Category, Values (raw — auto-boxed) | —                          | Distribution and spread; outliers by group        |
-| **Gauge**       | Value                               | —                          | Progress toward a target; single KPI with a range |
-| **Candlestick** | Date, Open, Close, Low, High        | —                          | OHLC financial / price data                       |
-| **Fan**         | X (time), Forecast (midline)        | Lower bound, Upper bound   | Forecasts with a confidence band                  |
+| Type | Required columns | Optional | Best for |
+|------|------------------|----------|----------|
+| **Bar** | X (category), Y (value) | Group/color | Comparing discrete categories |
+| **Line** | X, Y | Y2 (secondary axis), color | Trends over time; continuous data |
+| **Area** | X, Y | color | Cumulative totals; stacked proportions |
+| **Scatter** | X, Y | color | Correlation; outlier detection |
+| **Bubble** | X, Y | Size, color | Three variables at once (size = magnitude) |
+| **Pie** | Category, Value | — | Part-to-whole with few slices (≤ 8) |
+| **Donut** | Category, Value | — | Part-to-whole; center space for a label. **Hole size** (Display) sets `config.donutHolePercent`, 0–95% of the ring (same scale as Apex `donut.size`) |
+| **Sankey** | Source, Target, Value | — | Flows between stages or nodes |
+| **Funnel** | Stage/label, Value | — | Conversion funnels; drop-off by step |
+| **Waterfall** | Category, Delta (change) | — | Running total of increments/decrements (a bridge) |
+| **Treemap** | Name, Size (value) | Group | Hierarchical part-to-whole with many items |
+| **Heatmap** | X, Y, Value | — | Two-dimensional density; calendar views |
+| **Radar** | Indicator, Value | Series/group | Comparing several metrics across dimensions |
+| **Box Plot** | Category, Values (raw — auto-boxed) | — | Distribution and spread; outliers by group |
+| **Gauge** | Value | — | Progress toward a target; single KPI with a range |
+| **Candlestick** | Date, Open, Close, Low, High | — | OHLC financial / price data |
+| **Fan** | X (time), Forecast (midline) | Lower bound, Upper bound | Forecasts with a confidence band |
 
 **Horizontal bars** are not a separate type — pick **Bar** and set **Orientation → Horizontal** in the Display section (funnels are orientable too).
 
@@ -322,11 +322,18 @@ Open the **Display** section in Configure:
 - **Stacking** (bar / line / area) — _None_, _Stacked_, or _100% stacked_.
 - **Orientation** (bar / funnel) — vertical or horizontal.
 - **Legend** — hidden, or positioned top / bottom / left / right.
+- **Color scale** (map) — a map has no series legend, so in its place the editor shows **Color scale**: **Hidden**, or **Bottom left** (the default), **Bottom right**, **Top left** or **Top right**. It is stored in `config.legend` (`false`, or `{ "position": "top-right" }`) and applies on the canvas and in PNG/PDF exports. The top corners sit below the chart's title and subtitle, sized from their font sizes, so a larger title pushes the scale further down. Any other saved position, such as an older edge value (`top` / `bottom` / `left` / `right`), renders bottom-left. PNG/PDF exports draw the chart title with the same styling as the live chart (including a custom title font size), so the scale lands in the same place in both.
 - **Data labels** — show the value on each element.
 - **Smooth curves** (line / area / fan).
-- **Custom palette** — a comma-separated list of hex colors overrides the theme series colors.
+- **Theme palette** — **App theme** (the default) or one of sixteen presets, **Palette 1** to **Palette 16**, stored as `config.palettePreset`. Picking a preset clears any custom palette; switching chart type keeps it. Not offered, and a saved preset is ignored, on: **waterfall** and **candlestick** (up/down colours mean gain/loss), **gauge** (its own arc colour settings and theme bands), **heatmap** (a value colour ramp) and **map** (a two-colour low/high scale). Some presets include very light colours (for example in Palettes 1, 7 and 10) that are hard to see on light backgrounds and in PDF/PNG exports; pick another preset or a custom palette for charts with many series.
+- **Custom palette** — a comma-separated list of hex colors overrides the theme series colors, and a **Theme palette** preset when both are set.
 - **Title** and **Height (px)**.
 - **Max (gauge range)** — the top of a gauge's scale.
+- **Arc gradient** (gauge) — fill the arc from a **Start** colour (low end) to an **End** colour (high end); with the toggle off, pick one **Arc color** instead. Setting either replaces the needle's three theme bands with a neutral track plus a filled arc up to the value. **Reset to theme** clears both. The gradient follows the arc and is tied to the scale: each point is coloured by where it sits between min and max, a straight blend from Start to End (the same blend as the preview bar). A low value shows only the Start colour, and only a full gauge reaches End. In the app, with the gradient on and **Animation** on, the fill sweeps up from the minimum when the chart first draws or switches between Needle and Ring, and from the current value to each new value (instant with Animation off or reduced motion). Embedded dashboards and static exports show the final value with no sweep.
+- **Arc ends** (gauge) — **Flat** or **Round** sets the shape of the arc's ends on any gauge, with or without arc colours. **Round** rounds both the fill and the whole track, so the outer rim is rounded at the minimum and the maximum. The joins between a Needle's theme bands are drawn by ECharts and may also pick up a slight curve. With a gradient, the grey track past the value is rounded at the maximum too. **Flat** squares everything. **Auto** keeps the defaults: a gradient has flat ends, a **Ring** (stock or solid **Arc color**) has round ends, and a **Needle** (stock or solid **Arc color**) has square ends, as before. To round a solid-colour Needle without changing anything else, pick **Round**. **Reset to theme** returns this to Auto.
+- **Axis text size / Y axis ticks** (gauge) — on a **Needle** gauge, these size the scale numbers around the arc and set how many major ticks it has; on a **Ring** gauge, **Axis text size** sizes the centre readout and **Y axis ticks** has no effect.
+- **Scale value format** (gauge) — formats the numbers around a **Needle** gauge's arc (Number, Currency, Percent, SI). Left on auto, they are rounded to suit the tick spacing, so 6 ticks on 0–100 read `0, 17, 33 …` rather than long decimals. **Percent** on a scale that goes past 1 treats values as already out of 100 (`50` → `50%`). The centre value is not affected.
+- **Tooltip** (gauge) — hovering the dial shows the series name and value, using **Tooltip value format** if one is set; turn **Tooltip** off to hide it.
 
 ### Axes and reference lines (cartesian types)
 

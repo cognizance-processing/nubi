@@ -312,6 +312,44 @@ def test_render_widgets_svg_webgl_flagged():
     assert r["svg"] is None
 
 
+def _gauge_svg(props: dict, config: dict) -> str:
+    results = render_widgets_svg([
+        {
+            "id": "g1",
+            "type": "chart",
+            "chart_type": "gauge",
+            "encoding": {"value": "v"},
+            "props": props,
+            "config": config,
+            "content": None,
+            "columns": ["v"],
+            "rows": [[120]],
+            "width": 400,
+            "height": 300,
+        }
+    ])
+    r = results[0]
+    assert not r.get("error"), f"Unexpected error: {r.get('error')}"
+    return r.get("svg") or ""
+
+
+def test_render_widgets_svg_gauge_legacy_props_scale_with_yaxis_set():
+    """Legacy props.max/min still set the scale when config.yAxis exists
+    without max/min (e.g. only a Scale value format) — matching
+    ChartWidget.resolveConfig's per-field fold, not a 0..100 default."""
+    svg = _gauge_svg({"max": 500}, {"yAxis": {"format": "number", "splitNumber": 5}})
+    assert ">500<" in svg, "expected a 500 scale label (props.max)"
+    assert ">100<" in svg and ">0<" in svg
+
+
+def test_render_widgets_svg_gauge_partial_yaxis_wins_per_field():
+    """config.yAxis.max beats props.max; a missing yAxis.min still falls back
+    to props.min."""
+    svg = _gauge_svg({"max": 500, "min": 50}, {"yAxis": {"max": 200, "splitNumber": 5}})
+    assert ">200<" in svg and ">50<" in svg
+    assert ">500<" not in svg
+
+
 # ---------------------------------------------------------------------------
 # 4b. _run_node_script — TimeoutExpired partial output surfaced in error message
 # ---------------------------------------------------------------------------
@@ -1246,3 +1284,40 @@ class TestTextEffectiveContent:
 
     def test_query_negative_row_is_first(self):
         assert self._content({"source": "query", "row": -2}) == "Acme"
+
+
+# ---------------------------------------------------------------------------
+# renderer_fingerprint — stored thumbnails must invalidate on renderer edits
+# ---------------------------------------------------------------------------
+
+
+class TestRendererFingerprint:
+    def test_hashes_every_local_module_echarts_ssr_imports(self):
+        import os
+        import re
+
+        from app.dashboards import svg_render
+
+        with open(svg_render._ECHARTS_SSR_SCRIPT, encoding="utf-8") as fh:
+            src = fh.read()
+        render_dir = os.path.dirname(svg_render._ECHARTS_SSR_SCRIPT)
+        local = re.findall(r"from '\./([\w.-]+\.mjs)'", src)
+        assert "chart-palettes.mjs" in local
+        hashed = {os.path.normcase(p) for p in svg_render._RENDERER_SOURCES}
+        for name in local:
+            assert os.path.normcase(os.path.join(render_dir, name)) in hashed, name
+
+    def test_editing_a_source_changes_the_fingerprint(self, tmp_path, monkeypatch):
+        from app.dashboards import svg_render
+
+        palettes = tmp_path / "chart-palettes.mjs"
+        palettes.write_text("palette13: ['#20b9cd']\n", encoding="utf-8")
+        monkeypatch.setattr(svg_render, "_RENDERER_SOURCES", (str(palettes),))
+        svg_render.renderer_fingerprint.cache_clear()
+        try:
+            before = svg_render.renderer_fingerprint()
+            palettes.write_text("palette13: ['#20b9ce']\n", encoding="utf-8")
+            svg_render.renderer_fingerprint.cache_clear()
+            assert svg_render.renderer_fingerprint() != before
+        finally:
+            svg_render.renderer_fingerprint.cache_clear()

@@ -12,16 +12,18 @@
  * row-count / error so you rarely need to take it.
  *
  * Props:
- *   queryId  string — the widget's query_id (or options_query_id).
+ *   queryId      string — the widget's query_id (or options_query_id).
+ *   namedParams  object? — the widget's resolved params, so a parametric query
+ *                is checked with the values the canvas runs it with.
  */
 
 import { Link } from 'react-router-dom'
 import { ArrowUpRight, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react'
 import { useQuerySample } from './useInspectorData.js'
 
-export default function QueryStatusLink({ queryId }) {
+export default function QueryStatusLink({ queryId, namedParams = undefined }) {
   // limit 1: we only need "did it run, and how many rows", not a sample.
-  const { rowCount, loading, error } = useQuerySample(queryId, 1)
+  const { rowCount, loading, error } = useQuerySample(queryId, 1, namedParams)
 
   if (!queryId) return null
 

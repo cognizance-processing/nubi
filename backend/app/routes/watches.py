@@ -42,6 +42,7 @@ from pydantic import BaseModel
 
 from app.ai.watch import Watch, run_watch
 from app.auth.deps import verified_identity
+from app.auth.roles import require_writer
 from app.auth.scopes import has_scope
 from app.auth.verify import VerifiedIdentity
 from app.errors import AppError
@@ -380,7 +381,7 @@ async def get_watch(
 # ---------------------------------------------------------------------------
 
 
-@api_router.post("/watches", status_code=201)
+@api_router.post("/watches", status_code=201, dependencies=[Depends(require_writer)])
 async def create_watch(
     body: WatchIn,
     request: Request,
@@ -410,7 +411,7 @@ async def create_watch(
 # ---------------------------------------------------------------------------
 
 
-@api_router.put("/watches/{watch_id}")
+@api_router.put("/watches/{watch_id}", dependencies=[Depends(require_writer)])
 async def update_watch(
     watch_id: str,
     body: WatchIn,
@@ -453,7 +454,7 @@ async def update_watch(
 # ---------------------------------------------------------------------------
 
 
-@api_router.delete("/watches/{watch_id}")
+@api_router.delete("/watches/{watch_id}", dependencies=[Depends(require_writer)])
 async def delete_watch(
     request: Request,
     watch_id: str,
@@ -547,8 +548,10 @@ async def _resolve_metric_for_watch(metric_id: str, org_id: str | None = None):
     legacy unscoped resolution.
     """
     registry = get_metric_registry()
-    metric = registry.get(metric_id)
-    if metric is not None and org_id is not None:
+    metric = registry.get(metric_id, org_id)
+    # A registration under the org's own key is that org's metric; only a hit
+    # on a SHARED (org-less) entry still needs proving.
+    if metric is not None and org_id is not None and registry.owned(metric_id, org_id) is None:
         from app.metrics.registry import metric_belongs_to_org  # noqa: PLC0415
 
         if not await metric_belongs_to_org(metric_id, org_id):
@@ -564,7 +567,7 @@ async def _resolve_metric_for_watch(metric_id: str, org_id: str | None = None):
     return metric
 
 
-@api_router.post("/watches/{watch_id}/evaluate")
+@api_router.post("/watches/{watch_id}/evaluate", dependencies=[Depends(require_writer)])
 async def evaluate_watch_now(
     request: Request,
     watch_id: str,
@@ -612,7 +615,11 @@ async def watches_tick(
     would resolve each watch's owning identity, which is out of scope here.
     """
     secret = os.getenv("WATCHES_TICK_SECRET") or os.getenv("FLOWS_TICK_SECRET")
-    if not secret or x_nubi_tick_secret != secret:
+    import hmac  # noqa: PLC0415
+
+    if not secret or not hmac.compare_digest(
+        (x_nubi_tick_secret or "").encode("utf-8"), secret.encode("utf-8")
+    ):
         raise AppError("forbidden", "Invalid or missing tick secret.", 403)
 
     results: list[dict[str, Any]] = []

@@ -66,6 +66,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 from app.auth.deps import current_user
+from app.auth.roles import require_raw_data_author
 from app.repos.provider import Repo, get_repo
 from app.routes._org import resolve_org_id as _resolve_org_id
 
@@ -486,6 +487,7 @@ import re as _re
 
 from fastapi import Path, Request
 
+from app.connectors.duckdb_conn import datastore_connector_type
 from app.connectors.introspect import (
     introspect_tables as _introspect_tables_shared,
     resolve_table_ref as _resolve_table_ref,
@@ -586,7 +588,7 @@ async def _resolve_datastore_connector(
         raise AppError("not_found", f"Datastore {datastore_id!r} not found.", 404)
 
     cfg: dict = dict(ds.get("config") or {})
-    ctype = cfg.get("connector_type") or cfg.get("type") or "duckdb"
+    ctype = datastore_connector_type(cfg)
 
     if ctype != "duckdb":
         raise AppError(
@@ -632,7 +634,11 @@ def _count_rows(connector: Any, table: str) -> int | None:
         return None
 
 
-@router.get("/datastores/{datastore_id}/tables", response_model=TablesOut)
+@router.get(
+    "/datastores/{datastore_id}/tables",
+    response_model=TablesOut,
+    dependencies=[Depends(require_raw_data_author)],
+)
 async def list_datastore_tables(
     request: Request,
     datastore_id: str = Path(...),
@@ -679,6 +685,7 @@ async def list_datastore_tables(
 @router.get(
     "/datastores/{datastore_id}/tables/{table}/preview",
     response_model=PreviewOut,
+    dependencies=[Depends(require_raw_data_author)],
 )
 async def preview_datastore_table(
     request: Request,

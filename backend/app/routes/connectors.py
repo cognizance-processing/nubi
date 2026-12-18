@@ -127,9 +127,16 @@ def _demo_connector_row(org_id: str) -> dict[str, Any]:
     }
 
 
-async def _find_demo_hidden_row(org_id: str, repo: Repo) -> dict[str, Any] | None:
-    """Return the per-org demo-hidden marker datastore row, or ``None``."""
-    rows = await repo.list("datastores", org_id)
+async def _find_demo_hidden_row(
+    org_id: str, repo: Repo, rows: list[dict[str, Any]] | None = None
+) -> dict[str, Any] | None:
+    """Return the per-org demo-hidden marker datastore row, or ``None``.
+
+    *rows* lets a caller that already holds the org's datastores (the list
+    route) skip a second read of the same table.
+    """
+    if rows is None:
+        rows = await repo.list("datastores", org_id)
     for row in rows:
         cfg = row.get("config")
         if isinstance(cfg, dict) and cfg.get("connector_type") == _DEMO_HIDDEN_MARKER:
@@ -137,9 +144,11 @@ async def _find_demo_hidden_row(org_id: str, repo: Repo) -> dict[str, Any] | Non
     return None
 
 
-async def _demo_is_hidden(org_id: str, repo: Repo) -> bool:
+async def _demo_is_hidden(
+    org_id: str, repo: Repo, rows: list[dict[str, Any]] | None = None
+) -> bool:
     """Return ``True`` if this org has removed the demo connector."""
-    return (await _find_demo_hidden_row(org_id, repo)) is not None
+    return (await _find_demo_hidden_row(org_id, repo, rows)) is not None
 
 
 def _is_editable_demo_row(row: dict[str, Any]) -> bool:
@@ -163,7 +172,10 @@ def _is_editable_demo_row(row: dict[str, Any]) -> bool:
 
 
 async def _has_editable_demo(
-    org_id: str, repo: Repo, project_id: str | None = None
+    org_id: str,
+    repo: Repo,
+    project_id: str | None = None,
+    rows: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return ``True`` if the org has a user-owned editable demo connector.
 
@@ -171,7 +183,12 @@ async def _has_editable_demo(
     project owns its own demo bundle, so only the active project's editable
     demo should suppress the virtual "Demo data" card there.
     """
-    for row in await repo.list("datastores", org_id, project_id):
+    if rows is None:
+        rows = await repo.list("datastores", org_id, project_id)
+    for row in rows:
+        # *rows* may be org-wide; apply the same project scope the query would.
+        if project_id is not None and str(row.get("project_id")) != str(project_id):
+            continue
         if _is_editable_demo_row(row):
             return True
     return False
@@ -180,6 +197,8 @@ async def _has_editable_demo(
 # These are the ONLY keys that belong in the secret blob; everything else goes
 # into config.  This list is used for validation, not filtering — callers may
 # omit secret keys if they are not applicable.
+
+from app.connectors.duckdb_conn import guard_datastore_config as _guard_datastore_config  # noqa: E402
 
 _SECRET_KEYS: frozenset[str] = frozenset(
     {
@@ -190,8 +209,30 @@ _SECRET_KEYS: frozenset[str] = frozenset(
         "access_token",          # Databricks
         "aws_secret_access_key",  # Athena / object storage
         "private_key",            # Snowflake key-pair auth
+        "dsn",                    # a connection string embeds its password
+        "headers",                # request headers carry bearer tokens / keys
+        "s3_secret",              # object-storage secret key
     }
 )
+
+#: Credentials that clients (forms, files-as-code, the CLI) commonly place in
+#: ``config``.  They are moved into the encrypted secret blob on the way in
+#: instead of being refused, so nothing has to change on the client side.
+_RELOCATED_TO_SECRET: tuple[str, ...] = ("dsn", "headers", "s3_secret")
+
+
+def _relocate_credentials(data: Any) -> Any:
+    """Move credential-bearing ``config`` keys into ``secret`` (request pre-processing)."""
+    if not isinstance(data, dict) or not isinstance(data.get("config"), dict):
+        return data
+    config = dict(data["config"])
+    moved = {k: config.pop(k) for k in _RELOCATED_TO_SECRET if config.get(k) not in (None, "", {})}
+    if not moved:
+        return data
+    secret = dict(data.get("secret") or {})
+    for key, value in moved.items():
+        secret.setdefault(key, value)
+    return {**data, "config": config, "secret": secret}
 
 # ── Reserved config keys — server-only, never writable by users ───────────────
 # These flags are set exclusively by server-side provisioning code (app/sample.py,
@@ -239,6 +280,9 @@ class ConnectorSecret(BaseModel):
     access_token: str | None = None
     aws_secret_access_key: str | None = None
     private_key: str | None = None
+    dsn: str | None = None
+    headers: dict[str, str] | None = None
+    s3_secret: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return only the non-None values for storage in the secret store."""
@@ -260,6 +304,11 @@ class CreateConnectorIn(BaseModel):
     # with whatever config the caller supplies.
     seed: Literal["demo", "blank"] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _credentials_belong_in_the_secret(cls, data: Any) -> Any:
+        return _relocate_credentials(data)
+
     @model_validator(mode="after")
     def assert_no_secret_in_config(self) -> "CreateConnectorIn":
         """Raise if the caller accidentally put secret keys inside config."""
@@ -279,6 +328,11 @@ class UpdateConnectorIn(BaseModel):
     name: str | None = None
     config: ConnectorConfig | None = None
     secret: ConnectorSecret | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _credentials_belong_in_the_secret(cls, data: Any) -> Any:
+        return _relocate_credentials(data)
 
     @model_validator(mode="after")
     def assert_no_secret_in_config(self) -> "UpdateConnectorIn":
@@ -548,6 +602,7 @@ async def create_connector(
         safe_config = non_secret_config_override
     else:
         safe_config = _build_config(body.type, body.config.to_safe_dict())
+        _guard_datastore_config(safe_config, org_id)
 
     # CRITICAL: assert the secret is not leaking into config
     for key in _SECRET_KEYS:
@@ -640,8 +695,8 @@ async def list_connectors(
     # back on.
     if (
         await _in_demo_project(org_id, request)
-        and not await _demo_is_hidden(org_id, repo)
-        and not await _has_editable_demo(org_id, repo, active_project)
+        and not await _demo_is_hidden(org_id, repo, all_datastores)
+        and not await _has_editable_demo(org_id, repo, active_project, all_datastores)
     ):
         demo_row = _sanitise(_demo_connector_row(org_id))
         demo_row["status"] = demo_connector_status()
@@ -754,6 +809,13 @@ async def update_connector(
 
         existing_config.update(new_non_secret)
 
+        # A credential that has just been moved into the secret blob must not
+        # linger in (and win from) the plaintext config of an older row.
+        if body.secret is not None:
+            for key in _RELOCATED_TO_SECRET:
+                if getattr(body.secret, key, None) is not None:
+                    existing_config.pop(key, None)
+
         # An explicit ``null`` clears that key (``to_safe_dict`` drops Nones, so
         # without this an edit that empties an optional field — schema,
         # warehouse, bridge_id — "saves" but the old value comes back on reload).
@@ -762,6 +824,9 @@ async def update_connector(
         for key, value in explicit.items():
             if value is None and key not in _RESERVED_CONFIG_KEYS and key != "connector_type":
                 existing_config.pop(key, None)
+        _guard_datastore_config(
+            existing_config, org_id, existing=dict(existing.get("config") or {})
+        )
         fields["config"] = existing_config
 
     row = await repo.update("datastores", org_id, connector_id, fields)
@@ -846,7 +911,7 @@ async def delete_connector(
     return Response(status_code=204)
 
 
-@router.post("/{connector_id}/test")
+@router.post("/{connector_id}/test", dependencies=[Depends(require_writer)])
 async def test_connector(
     connector_id: str,
     request: Request,

@@ -49,7 +49,7 @@
  */
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { useFilterRefire, useResolvedParams, useSetVariable, useVariable } from '../VariableStore.jsx'
+import { useFilterRefire, useResolvedParams, useSetVariable, useVariable, type VariableChangeMeta } from '../VariableStore.jsx'
 import { resolveTextColors } from '../textColors.js'
 import {
   Combobox,
@@ -57,6 +57,8 @@ import {
   DateRangePicker,
   normOption,
   useFilterOptions,
+  chooseFilterOptions,
+  FILTER_BOX_CLS,
 } from '../inputs/index.js'
 
 // ---------------------------------------------------------------------------
@@ -81,10 +83,11 @@ function TextFilter({ label, placeholder, value, onChange, size = 'md' }) {
         placeholder={placeholder ?? 'Filter…'}
         onChange={e => onChange(e.target.value)}
         className={[
-          'w-full rounded-lg border bg-surface text-fg transition-all duration-150',
+          'w-full text-fg transition-all duration-150',
+          FILTER_BOX_CLS,
           sizeCls,
           'focus:outline-none focus:ring-2 focus:ring-ring/50',
-          hasValue ? 'border-primary/60 font-medium' : 'border-border hover:border-ring/50',
+          hasValue ? 'font-medium' : '',
         ].join(' ')}
       />
     </div>
@@ -191,6 +194,7 @@ export default function FilterWidget({ widget, options = [] }) {
   const {
     options: queryOptions,
     loading: optionsLoading,
+    loaded: optionsLoaded,
     mode: optionsMode,
     onSearch,
     refetch,
@@ -212,9 +216,16 @@ export default function FilterWidget({ widget, options = [] }) {
     // Intentionally depend ONLY on refireEpoch so this fires once per cascade bump.
   }, [refireEpoch])
 
-  // Choose the option source: search-mode results, else the static prop.
+  // Choose the option source: the widget's own query answer (search mode, or a
+  // list linked to other filters) once it has arrived, even when it is empty;
+  // else the static prop.
   const cascades = Boolean(wProps.options_params && Object.values(wProps.options_params).some((v: any) => v?.ref))
-  const rawOptions = (optionsMode === 'search' || cascades) && queryOptions.length > 0 ? queryOptions : options
+  const rawOptions = chooseFilterOptions({
+    live: optionsMode === 'search' || cascades,
+    loaded: optionsLoaded,
+    queryOptions,
+    seedOptions: options,
+  })
   const normed = useMemo(() => (rawOptions ?? []).map(normOption), [rawOptions])
 
   // In search mode, ensure already-selected values still have a row+label even
@@ -250,9 +261,9 @@ export default function FilterWidget({ widget, options = [] }) {
     }
   }, [storeValue])
 
-  const handleChange = useCallback((newValue) => {
+  const handleChange = useCallback((newValue, meta?: VariableChangeMeta) => {
     setLocalValue(newValue)
-    if (target_var) setVariable(target_var, newValue)
+    if (target_var) setVariable(target_var, newValue, meta)
   }, [target_var, setVariable])
 
   // `auto_select_first` — land on the first option instead of on "All".
@@ -270,7 +281,10 @@ export default function FilterWidget({ widget, options = [] }) {
     const first = optionsForList[0]
     if (!first) return
     autoSelectedRef.current = true
-    handleChange(subtype === 'multiselect' ? [first.v] : first.v)
+    // `auto`: this is the board's own default view, not a reader's choice — it
+    // stays out of the URL, so the board still counts as unfiltered (and gets
+    // its gallery picture taken).
+    handleChange(subtype === 'multiselect' ? [first.v] : first.v, { auto: true })
   }, [wProps.auto_select_first, target_var, storeValue, optionsForList, subtype, handleChange])
 
   // CSS variables bridge per-widget style across the portal boundary (F1 caveat:

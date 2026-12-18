@@ -30,6 +30,9 @@ import { profileTable, suggestVisuals } from './chartSuggest.js'
 import { titleText, withTitleText } from './titleValue.js'
 import { parseNumberInput } from './numberInput.js'
 import { registeredMaps, mapLabel, mapCategory } from '../../lib/maps.js'
+import { DEFAULT_PALETTE, GAUGE_ARC_START, GAUGE_ARC_END } from '../../lib/chartOptionShared.js'
+import { PALETTE_PRESET_OPTIONS, PRESET_EXCLUDED_CHART_TYPES } from '../../../scripts/render/chart-palettes.mjs'
+import { safePalette } from '../../../scripts/render/colors.mjs'
 
 // Chart types that use an x/y cartesian axis system (show axis config +
 // reference lines). Combo is cartesian too — buildCombo() honours axes and
@@ -41,6 +44,8 @@ const STACKABLE_TYPES = new Set(['bar', 'line', 'area', 'combo'])
 const ORIENTABLE_TYPES = new Set(['bar', 'funnel'])
 // Chart types that support dual y-axis (combo is inherently dual: bars left, lines right)
 const DUAL_AXIS_TYPES = new Set(['line', 'area', 'combo'])
+// Types whose data labels sit above line/scatter points (dataLabels.avoidOverlap).
+const LABEL_SPREAD_TYPES = new Set(['line', 'area', 'combo', 'scatter', 'bubble'])
 
 const VALUE_FORMAT_OPTIONS = [
   { value: '', label: '— auto —' },
@@ -52,6 +57,15 @@ const VALUE_FORMAT_OPTIONS = [
 ]
 
 const LEGEND_POSITIONS = ['top', 'bottom', 'left', 'right']
+// A map has no series legend: `config.legend` places its colour scale
+// (visualMap) in a corner instead. Any other saved position renders, and is
+// shown here, as bottom-left (see mapVisualMapLayout).
+const MAP_SCALE_POSITIONS = [
+  { value: 'bottom-left', label: 'Bottom left' },
+  { value: 'bottom-right', label: 'Bottom right' },
+  { value: 'top-left', label: 'Top left' },
+  { value: 'top-right', label: 'Top right' },
+]
 
 /**
  * SeriesList — an ordered list of column pickers for combo bar/line series.
@@ -106,12 +120,18 @@ function SeriesList({ label, hint, series, columns, onChange }) {
   )
 }
 
-export function ChartConfig({ widget, onChange }) {
-  const { columns, table, introspecting } = useColumnIntrospection(widget.query_id)
+export function ChartConfig({ widget, onChange, namedParams = undefined }) {
+  const { columns, table, introspecting } = useColumnIntrospection(widget.query_id, namedParams)
   const enc = widget.encoding ?? {}
   const cfg = widget.config ?? {}
   const wProps = widget.props ?? {}
   const baseType = widget.chart_type || 'bar'
+  // Solid arc fallback matches resolvePalette(config, theme)[0] in chart-options.ts.
+  // Invalid custom colours are dropped there too (safePalette), so skip them here.
+  const gaugeDefaultArcColor = safePalette(cfg.palette, null)?.[0] || DEFAULT_PALETTE[0]
+  // Types whose colours carry meaning ignore presets (see chart-palettes.mjs).
+  // Renderers lowercase the type before presetConfigFor; match that here.
+  const usesPalettePreset = !PRESET_EXCLUDED_CHART_TYPES.includes(String(baseType).toLowerCase())
 
   // Chart types that fit this query's actual result — only chart shapes here,
   // since this panel configures a chart widget (a KPI/table nomination would
@@ -342,6 +362,79 @@ export function ChartConfig({ widget, onChange }) {
           </div>
         )}
 
+        {/* Gauge arc colour — gradient (low→high) or one solid colour. Unset
+            keeps the stock look (needle: theme bands; ring: palette[0]). */}
+        {isGauge && (
+          <div className="space-y-1.5">
+            <ToggleRow
+              label="Arc gradient"
+              checked={!!cfg.gaugeArcGradient}
+              onChange={v => setConfig('gaugeArcGradient', v || undefined)}
+            />
+            {cfg.gaugeArcGradient ? (
+              <div className="flex items-center gap-1.5">
+                <ColorSwatch
+                  title="Start (low)"
+                  value={cfg.gaugeArcStart}
+                  fallback={GAUGE_ARC_START}
+                  onChange={v => setConfig('gaugeArcStart', v || undefined)}
+                />
+                <div
+                  className="flex-1 h-2 rounded-full"
+                  // Same straight sRGB start→end blend the renderer samples
+                  // along the arc (lerpGaugeArcColor in chart-options.ts).
+                  style={{ background: `linear-gradient(to right, ${cfg.gaugeArcStart || GAUGE_ARC_START}, ${cfg.gaugeArcEnd || GAUGE_ARC_END})` }}
+                />
+                <ColorSwatch
+                  title="End (high)"
+                  value={cfg.gaugeArcEnd}
+                  fallback={GAUGE_ARC_END}
+                  onChange={v => setConfig('gaugeArcEnd', v || undefined)}
+                />
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <ColorSwatch
+                  title="Arc color"
+                  value={cfg.gaugeArcColor}
+                  fallback={gaugeDefaultArcColor}
+                  onChange={v => setConfig('gaugeArcColor', v || undefined)}
+                />
+                <span className="text-[12px] text-muted">
+                  {cfg.gaugeArcColor
+                    ? 'Arc color'
+                    : ((cfg.gaugeStyle ?? 'needle') === 'ring' ? 'Theme default' : 'Theme bands (default)')}
+                </span>
+              </div>
+            )}
+            <div>
+              <FieldLabel>Arc ends</FieldLabel>
+              <select
+                className={selectCls}
+                value={cfg.gaugeArcCaps === 'flat' || cfg.gaugeArcCaps === 'round' ? cfg.gaugeArcCaps : ''}
+                onChange={e => setConfig('gaugeArcCaps', e.target.value || undefined)}
+              >
+                <option value="">Auto</option>
+                <option value="flat">Flat</option>
+                <option value="round">Round</option>
+              </select>
+            </div>
+            {(cfg.gaugeArcGradient || cfg.gaugeArcStart || cfg.gaugeArcEnd || cfg.gaugeArcColor || cfg.gaugeArcCaps) && (
+              <button
+                type="button"
+                className="text-[12px] text-muted hover:text-fg underline"
+                onClick={() => {
+                  const next = { ...cfg }
+                  for (const k of ['gaugeArcGradient', 'gaugeArcStart', 'gaugeArcEnd', 'gaugeArcColor', 'gaugeArcCaps']) delete next[k]
+                  onChange({ ...widget, config: next })
+                }}
+              >
+                Reset to theme
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Radial / gauge scale — the 0..max the arc or rings are filled against */}
         {(isGauge || isRadialBar) && (
           <div className="flex gap-1.5">
@@ -403,7 +496,24 @@ export function ChartConfig({ widget, onChange }) {
           />
         )}
 
-        {/* Legend */}
+        {/* Legend — on a map, the colour scale's corner (see MAP_SCALE_POSITIONS) */}
+        {isMap ? (
+        <div>
+          <FieldLabel>Color scale</FieldLabel>
+          <select
+            className={selectCls}
+            value={cfg.legend === false ? 'none'
+              : (MAP_SCALE_POSITIONS.some(p => p.value === cfg.legend?.position) ? cfg.legend.position : 'bottom-left')}
+            onChange={e => {
+              if (e.target.value === 'none') setConfig('legend', false)
+              else setConfig('legend', { position: e.target.value })
+            }}
+          >
+            <option value="none">Hidden</option>
+            {MAP_SCALE_POSITIONS.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
+          </select>
+        </div>
+        ) : (
         <div>
           <FieldLabel>Legend</FieldLabel>
           <div className="flex gap-1.5">
@@ -420,6 +530,7 @@ export function ChartConfig({ widget, onChange }) {
             </select>
           </div>
         </div>
+        )}
 
         <div className="flex gap-1.5">
           <div className="flex-1">
@@ -443,6 +554,21 @@ export function ChartConfig({ widget, onChange }) {
             </div>
           )}
         </div>
+
+        {/* Gauge arc scale labels — reuses yAxis.format (no Date: a scale is numeric). */}
+        {isGauge && (
+          <div>
+            <FieldLabel>Scale value format</FieldLabel>
+            <select
+              className={selectCls}
+              value={typeof cfg.yAxis?.format === 'string' ? cfg.yAxis.format : ''}
+              onChange={e => setAxisConfig('yAxis', 'format', e.target.value || undefined)}
+            >
+              {VALUE_FORMAT_OPTIONS.filter(o => o.value !== 'date').map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+            <p className="text-[12px] text-muted mt-1 leading-snug">Arc tick labels (needle); empty = auto.</p>
+          </div>
+        )}
 
         {/* Data labels — a boolean by default; picking a format or a position
             promotes the value to the object form the renderer also accepts. */}
@@ -478,6 +604,14 @@ export function ChartConfig({ widget, onChange }) {
               </div>
             )}
           </div>
+        )}
+        {!!cfg.dataLabels && LABEL_SPREAD_TYPES.has(baseType) && (
+          <ToggleRow
+            label="Keep labels apart"
+            hint="Move a number up or down where it would cover another"
+            checked={dataLabelObj.avoidOverlap === true}
+            onChange={v => setDataLabel('avoidOverlap', v ? true : undefined)}
+          />
         )}
 
         {/* Tooltip — on by default; the format applies to the hovered value. */}
@@ -568,6 +702,30 @@ export function ChartConfig({ widget, onChange }) {
           />
         )}
 
+        {/* Donut hole size — % of the ring's outer diameter (same scale as the
+            legacy Apex donut "Center size"). Unset keeps the default ring. */}
+        {baseType === 'donut' && (
+          <div>
+            <div className="flex items-center justify-between">
+              <FieldLabel>Hole size ({cfg.donutHolePercent ?? 67}%)</FieldLabel>
+              {cfg.donutHolePercent != null && (
+                <button
+                  type="button"
+                  className="text-[12px] text-muted hover:text-fg underline"
+                  onClick={() => setConfig('donutHolePercent', undefined)}
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+            <input
+              type="range" min={0} max={95} step={1} className="w-full"
+              value={cfg.donutHolePercent ?? 67}
+              onChange={e => setConfig('donutHolePercent', parseInt(e.target.value, 10))}
+            />
+          </div>
+        )}
+
         {/* Smooth lines (line/area/fan and combo line series) */}
         {(baseType === 'line' || baseType === 'area' || baseType === 'fan' || baseType === 'combo') && (
           <ToggleRow
@@ -575,6 +733,30 @@ export function ChartConfig({ widget, onChange }) {
             checked={cfg.smooth !== false}
             onChange={v => setConfig('smooth', v)}
           />
+        )}
+
+        {/* Theme palette preset (every chart drawing from the series palette).
+            Picking a preset clears the custom palette, which would otherwise win. */}
+        {usesPalettePreset && (
+          <div>
+            <FieldLabel>Theme palette</FieldLabel>
+            <select
+              className={selectCls}
+              value={cfg.palettePreset || 'app'}
+              onChange={e => {
+                const v = e.target.value
+                if (v === 'app') { setConfig('palettePreset', undefined); return }
+                onChange({ ...widget, config: { ...cfg, palettePreset: v, palette: undefined } })
+              }}
+            >
+              <optgroup label="Nubi">
+                <option value="app">App theme</option>
+              </optgroup>
+              <optgroup label="Presets">
+                {PALETTE_PRESET_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+              </optgroup>
+            </select>
+          </div>
         )}
 
         {/* Custom palette */}
@@ -592,6 +774,9 @@ export function ChartConfig({ widget, onChange }) {
               setConfig('palette', colors.length ? colors : undefined)
             }}
           />
+          {usesPalettePreset && (
+            <p className="text-[10px] text-muted/70 mt-1">Overrides the theme palette when set.</p>
+          )}
         </div>
 
         {/* Chart title */}

@@ -265,6 +265,8 @@ The **Invoices** card lists your invoice history. Each row shows the invoice num
 - An invoice that includes VAT is marked **(incl. VAT)** next to its total.
 - Your first invoice appears after your first billing cycle.
 
+Each invoice is also emailed to your billing contact with the PDF attached. An invoice still to be paid arrives as an **invoice** and a settled one as a **receipt**. The email summarizes the invoice number, billing period, subtotal, VAT and wallet credit (where they apply) and the total, and has a **View billing** button that opens this page.
+
 ### VAT
 
 Whether VAT appears on your invoice depends on the issuing entity:

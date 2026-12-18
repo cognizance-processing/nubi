@@ -66,9 +66,14 @@ const require = createRequire(import.meta.url)
 // a directory that contains node_modules/echarts/core.js.  This is robust when
 // the script is invoked from a git worktree (which has no node_modules of its
 // own) because it will walk up to the real repo root where node_modules lives.
-import { fileURLToPath } from 'url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, resolve } from 'path'
-import { existsSync, readFileSync } from 'fs'
+import { existsSync, readFileSync, realpathSync } from 'fs'
+import { safeColor, safePalette, hexWithAlpha } from './colors.mjs'
+import { presetPalette, presetConfigFor } from './chart-palettes.mjs'
+import { scrubRenderedHtml } from './option-scrub.mjs'
+import { mapVisualMapLayout } from './map-title-clearance.mjs'
+import { buildChartTitleOption } from './chart-title-from-config.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -98,6 +103,11 @@ const REPO_ROOT = existsSync(resolve(DIRECT_ROOT, 'node_modules', 'echarts', 'co
   ? DIRECT_ROOT
   : findEchartsRoot(__dirname)
 
+/** Dynamic import by absolute path (Windows ESM requires file:// URLs). */
+function importAbs(absPath) {
+  return import(pathToFileURL(absPath).href)
+}
+
 // Dynamic import of echarts — lets us emit a clear install error if missing.
 let echartsInit
 let echartsRegisterMap
@@ -105,8 +115,8 @@ try {
   if (!REPO_ROOT) throw new Error(
     'node_modules/echarts not found — run `npm install` in the repo root'
   )
-  const echarts = await import(resolve(REPO_ROOT, 'node_modules/echarts/core.js'))
-  const { SVGRenderer } = await import(resolve(REPO_ROOT, 'node_modules/echarts/renderers.js'))
+  const echarts = await importAbs(resolve(REPO_ROOT, 'node_modules/echarts/core.js'))
+  const { SVGRenderer } = await importAbs(resolve(REPO_ROOT, 'node_modules/echarts/renderers.js'))
   const {
     BarChart, LineChart, ScatterChart, PieChart, HeatmapChart, GaugeChart,
     // Server renders used to fall back to a BAR chart for every type without a
@@ -118,7 +128,7 @@ try {
     // geometry was registered on this side. The geometry ships in the repo, so
     // the honest answer is to register it and draw the map.
     MapChart,
-  } = await import(resolve(REPO_ROOT, 'node_modules/echarts/charts.js'))
+  } = await importAbs(resolve(REPO_ROOT, 'node_modules/echarts/charts.js'))
   const {
     GridComponent, TooltipComponent, LegendComponent,
     VisualMapComponent, DataZoomComponent, TitleComponent,
@@ -130,7 +140,7 @@ try {
     RadarComponent,
     // A map series needs the geo coordinate system registered alongside it.
     GeoComponent,
-  } = await import(resolve(REPO_ROOT, 'node_modules/echarts/components.js'))
+  } = await importAbs(resolve(REPO_ROOT, 'node_modules/echarts/components.js'))
 
   echarts.use([
     SVGRenderer,
@@ -195,12 +205,13 @@ function isNumericCol(arr) {
 
 /**
  * Resolve the colour list a chart should draw with: a widget's own
- * `config.palette` if the author set one, else the generic default.
+ * `config.palette` if the author set one, else a named `config.palettePreset`
+ * (chart-palettes.mjs), else the generic default.
  * Mirrors `resolvePalette` in embed/widgets/chart-options.js.
  */
 function resolvePalette(config) {
-  const p = config && config.palette
-  return Array.isArray(p) && p.length ? p : PALETTE
+  // Colours end up in SVG attributes: keep only plain colour values.
+  return safePalette(config && config.palette, null) || presetPalette(config) || PALETTE
 }
 
 /**
@@ -251,7 +262,26 @@ function baseAxesOption(xData, isDark = false) {
   }
 }
 
+/**
+ * baseAxesOption with the axes swapped for horizontal bars: value on x,
+ * category on y, and a wider left margin for the category labels.
+ */
+function horizontalAxesOption(catData, isDark = false) {
+  return {
+    ...baseAxesOption(catData, isDark),
+    grid: { left: 80, right: 24, top: 24, bottom: 36, containLabel: false },
+    xAxis: { type: 'value', axisLabel: { fontSize: 11 } },
+    yAxis: { type: 'category', data: catData, axisLabel: { fontSize: 11 } },
+  }
+}
+
+/**
+ * Bar chart, vertical or (config.orientation === 'horizontal') horizontal.
+ * Mirrors buildBar in chart-options.js: the series are the same either way and
+ * only the axes swap, category on y and value on x when horizontal.
+ */
 function buildBar(colMap, xCol, yCol, colorCol, config = {}) {
+  const axesOption = config.orientation === 'horizontal' ? horizontalAxesOption : baseAxesOption
   const xData = toStrings(colMap[xCol] || [])
   const yData = toNumbers(colMap[yCol] || [])
   if (!xData.length) return emptyOption()
@@ -271,12 +301,12 @@ function buildBar(colMap, xCol, yCol, colorCol, config = {}) {
         itemStyle: { color: palette[i % palette.length] },
       }
     })
-    return { ...baseAxesOption(allCats), color: palette, series }
+    return { ...axesOption(allCats), color: palette, series }
   }
   return {
-    ...baseAxesOption(xData),
+    ...axesOption(xData),
     color: palette,
-    series: [{ type: 'bar', data: yData, itemStyle: { color: palette[0] } }],
+    series: [{ type: 'bar', data: colorByPoint(yData, palette, config), itemStyle: { color: palette[0] } }],
   }
 }
 
@@ -330,13 +360,26 @@ function buildScatter(colMap, xCol, yCol, config = {}) {
   }
 }
 
+/**
+ * Donut ring radii from `config.donutHolePercent` (Apex `donut.size` scale:
+ * hole diameter as a % of the outer diameter, clamped 0..95). Mirrors
+ * `donutRadius` in embed/widgets/chart-options.ts — keep the two in sync.
+ */
+function donutRadius(config) {
+  const raw = config && config.donutHolePercent
+  const n = Number(raw)
+  if (raw == null || raw === '' || !Number.isFinite(n)) return ['48%', '72%']
+  const pct = Math.min(95, Math.max(0, n))
+  return [`${+(72 * pct / 100).toFixed(2)}%`, '72%']
+}
+
 function buildPie(colMap, xCol, yCol, donut = false, config = {}) {
   const names = toStrings(colMap[xCol] || [])
   const vals = toNumbers(colMap[yCol] || [])
   if (!names.length) return emptyOption()
   const palette = resolvePalette(config)
   const pieData = names.map((n, i) => ({ name: n, value: vals[i] }))
-  const radius = donut ? ['40%', '65%'] : '65%'
+  const radius = donut ? donutRadius(config) : '65%'
   return {
     color: palette,
     backgroundColor: 'transparent',
@@ -594,10 +637,15 @@ function buildBoxplot(colMap, xCol, yCol, config = {}) {
     const q = (p) => arr[Math.min(arr.length - 1, Math.max(0, Math.round((arr.length - 1) * p)))]
     return [arr[0], q(0.25), q(0.5), q(0.75), arr[arr.length - 1]]
   })
+  const palette = resolvePalette(config)
   return {
     ...baseAxesOption(names),
-    color: resolvePalette(config),
-    series: [{ type: 'boxplot', data: boxes }],
+    color: palette,
+    // Matches the live builder (chart-options.ts): palette[0] border, 25% tint fill.
+    series: [{
+      type: 'boxplot', data: boxes,
+      itemStyle: { color: hexWithAlpha(palette[0], 0.25, 'rgba(99,102,241,0.25)'), borderColor: palette[0] },
+    }],
   }
 }
 
@@ -645,21 +693,18 @@ function buildFan(colMap, enc, config = {}) {
   return { ...baseAxesOption(xs), color: palette, series }
 }
 
-function buildHBar(colMap, xCol, yCol, config = {}) {
-  const catData = toStrings(colMap[xCol] || [])
-  const valData = toNumbers(colMap[yCol] || [])
-  if (!catData.length) return emptyOption()
-  const palette = resolvePalette(config)
-  return {
-    color: palette,
-    backgroundColor: 'transparent',
-    animation: false,
-    grid: { left: 80, right: 24, top: 24, bottom: 36, containLabel: false },
-    xAxis: { type: 'value', axisLabel: { fontSize: 11 } },
-    yAxis: { type: 'category', data: catData, axisLabel: { fontSize: 11 } },
-    tooltip: { show: false },
-    series: [{ type: 'bar', data: valData, itemStyle: { color: palette[0] } }],
-  }
+/** Legacy chart_type 'hbar': a horizontal bar, through the same path as 'bar'. */
+function buildHBar(colMap, xCol, yCol, colorCol, config = {}) {
+  return buildBar(colMap, xCol, yCol, colorCol, { ...config, orientation: 'horizontal' })
+}
+
+/**
+ * Single-series bar data, one palette colour per bar when
+ * `config.colorByPoint` is set (mirrors buildBar in chart-options.js).
+ */
+function colorByPoint(values, palette, config) {
+  if (!config || !config.colorByPoint) return values
+  return values.map((v, i) => ({ value: v, itemStyle: { color: palette[i % palette.length] } }))
 }
 
 /**
@@ -712,33 +757,176 @@ function buildCombo(colMap, enc, config = {}) {
   return option
 }
 
+// Gauge arc colours — mirrors gaugeArc / lerpGaugeArcColor / gaugeArcStops /
+// gaugeUnderlay in embed/widgets/chart-options.ts. Gradient = the arc track
+// split into colour stops sampled along the SCALE and filled up to the value
+// (a bbox gradient on `progress` would run left->right and squeeze into a
+// short fill), plus a half-segment-offset underlay that hides the seams.
+const GAUGE_ARC_START = '#E24B4A'
+const GAUGE_ARC_END = '#1D9E75'
+const GAUGE_TRACK = 'rgba(148,163,184,0.18)'
+const GAUGE_CLEAR = 'rgba(0,0,0,0)'
+const GAUGE_ARC_SEGMENTS = 96
+
+function parseRgbColor(c) {
+  if (typeof c !== 'string') return null
+  const s = c.trim()
+  let m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s)
+  if (m) {
+    const h = m[1].length === 3 ? [...m[1]].map((x) => x + x).join('') : m[1]
+    return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16))
+  }
+  m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i.exec(s)
+  return m ? [m[1], m[2], m[3]].map((x) => Math.max(0, Math.min(255, Number(x)))) : null
+}
+
+function lerpGaugeArcColor(start, end, t) {
+  const a = parseRgbColor(start) || parseRgbColor(GAUGE_ARC_START)
+  const b = parseRgbColor(end) || parseRgbColor(GAUGE_ARC_END)
+  const k = Math.max(0, Math.min(1, Number(t) || 0))
+  return '#' + a.map((x, i) => Math.round(x + (b[i] - x) * k).toString(16).padStart(2, '0')).join('')
+}
+
+function gaugeArcStops(grad, frac, shift, rest) {
+  const n = GAUGE_ARC_SEGMENTS
+  const out = []
+  let prev = 0
+  for (let i = 1; prev < frac; i++) {
+    const t = Math.min(frac, (i - shift) / n)
+    if (t <= prev) continue
+    out.push([t, lerpGaugeArcColor(grad.start, grad.end, (prev + t) / 2)])
+    prev = t
+  }
+  if (frac < 1) out.push([1, rest])
+  return out
+}
+
+// One-shot render (no merge), so the underlay is only emitted for a gradient.
+function gaugeUnderlay(grad, { min, max, startAngle, endAngle, width, frac, round = false }) {
+  return {
+    type: 'gauge', silent: true, z: 1, min, max, startAngle, endAngle,
+    axisLine: { show: true, roundCap: !!round, lineStyle: { width, color: gaugeArcStops(grad, frac, 0.5, GAUGE_TRACK) } },
+    progress: { show: false }, pointer: { show: false }, anchor: { show: false },
+    axisTick: { show: false }, splitLine: { show: false }, axisLabel: { show: false },
+    title: { show: false }, detail: { show: false },
+    data: [],
+  }
+}
+
+function gaugeArc(config) {
+  const grad = config.gaugeArcGradient
+    ? { start: config.gaugeArcStart || GAUGE_ARC_START, end: config.gaugeArcEnd || GAUGE_ARC_END }
+    : null
+  return { grad, solid: grad ? null : (config.gaugeArcColor || null) }
+}
+
+// Mirrors resolveGaugeArcCaps in embed/widgets/chart-options.ts.
+function resolveGaugeArcCaps(config, { grad, solid }) {
+  const c = config?.gaugeArcCaps
+  if (c === 'flat' || c === 'round') return c
+  if (grad) return 'flat'
+  if (solid && config?.gaugeStyle === 'ring') return 'round'
+  return null
+}
+
+// Mirrors positiveOr / gaugeTextSize in embed/widgets/chart-options.ts:
+// "Axis text size" -> needle scale labels / ring centre text; "Y axis ticks"
+// -> needle splitNumber. Unset keeps this renderer's existing defaults.
+function positiveOr(v, fallback) {
+  const n = Number(v)
+  return v != null && Number.isFinite(n) && n > 0 ? n : fallback
+}
+function gaugeTextSize(config, fallback) {
+  return positiveOr(config.yAxis?.axisLabel?.fontSize ?? config.xAxis?.axisLabel?.fontSize, fallback)
+}
+
+// Needle arc tick labels — mirrors gaugeScaleLabelFormatter in
+// embed/widgets/chart-options.ts (auto decimals from the tick step; gauge
+// 'percent' on a range past 1 = value + '%'). This renderer has no
+// makeFormatter, so the author formats are a compact copy of its kinds
+// (number / currency / percent / percent100 / si; 'date' -> auto).
+function gaugeScaleLabelFormatter({ min = 0, max = 100, splitNumber = 10, format, locale } = {}) {
+  const lo = Number(min), hi = Number(max)
+  const step = Math.abs(hi - lo) / Math.max(Number(splitNumber) || 1, 1)
+  // Fewest decimals (0..2) that show the step exactly (0.25 -> 2, 2.5 -> 1);
+  // a step that never comes out exact (100/6) rounds by size instead.
+  const exactDp = [0, 1, 2].find((d) => {
+    const x = step * 10 ** d
+    return Math.abs(x - Math.round(x)) < 1e-9 * Math.max(1, x)
+  })
+  const autoDp = exactDp ?? (!(step < 1) ? 0 : step >= 0.1 ? 1 : 2)
+  const spec = typeof format === 'string' && format ? { kind: format }
+    : (format && typeof format === 'object' && !Array.isArray(format) ? format : null)
+  const kind = spec ? (spec.kind || 'number') : null
+  const loc = (spec && spec.locale) || locale
+  const nf = (opts) => new Intl.NumberFormat(loc, opts)
+  let fmt
+  if (!kind || kind === 'date') {
+    const f = nf({ maximumFractionDigits: autoDp }); fmt = (n) => f.format(n)
+  } else if (kind === 'percent' && (hi > 1 || hi - lo > 1)) {
+    const f = nf({ maximumFractionDigits: spec.decimals ?? autoDp }); fmt = (n) => `${f.format(n)}%`
+  } else if (kind === 'percent') {
+    const f = nf({ style: 'percent', maximumFractionDigits: spec.decimals ?? 1 }); fmt = (n) => f.format(n)
+  } else if (kind === 'percent100') {
+    fmt = (n) => `${n.toFixed(spec.decimals ?? 1)}%`
+  } else if (kind === 'currency') {
+    const f = nf({ style: 'currency', currency: spec.currency || 'USD', maximumFractionDigits: spec.decimals ?? 0 })
+    fmt = (n) => f.format(n)
+  } else if (kind === 'si') {
+    const d = spec.decimals ?? 1
+    const units = [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'k']]
+    fmt = (n) => {
+      const u = units.find(([v]) => Math.abs(n) >= v)
+      return u ? (n / u[0]).toFixed(d).replace(/\.0+$/, '') + u[1] : String(Math.round(n * 100) / 100)
+    }
+  } else {
+    const f = nf({ maximumFractionDigits: spec.decimals ?? 2 }); fmt = (n) => f.format(n)
+  }
+  return (v) => {
+    if (v == null || v === '') return ''
+    const n = Number(v)
+    return Number.isFinite(n) ? fmt(n) : ''
+  }
+}
+
 function buildGauge(colMap, valueCol, props = {}, config = {}) {
   const vals = toNumbers(colMap[valueCol] || [])
   const value = vals[0] ?? 0
-  const max = props.max ?? config.max ?? Math.max(value * 1.5, 100)
-  const min = props.min ?? config.min ?? 0
+  // Same chain as the in-app path: ChartWidget.resolveConfig fills each of
+  // config.yAxis.max/min from legacy props.max/min when that field is unset
+  // (even if yAxis holds other keys, e.g. format), then embed's buildGauge
+  // falls back to config.max/min, then 0..100.
+  const max = config.yAxis?.max ?? props.max ?? config.max ?? 100
+  const min = config.yAxis?.min ?? props.min ?? config.min ?? 0
   const palette = resolvePalette(config)
+  const { grad, solid } = gaugeArc(config)
+  const span = max - min
+  const frac = span > 0 && Number.isFinite(value) ? Math.max(0, Math.min(1, (value - min) / span)) : 0
+  const splitNumber = positiveOr(config.yAxis?.splitNumber, 10)
+  const caps = resolveGaugeArcCaps(config, { grad, solid })
+  const progressRound = caps ? caps === 'round' : config.gaugeStyle === 'ring'
+  const axisRound = caps === 'round'
   // 'ring' — radial progress ring (Apex radialBar look), mirroring the
-  // browser builder in embed/widgets/chart-options.js so thumbnails match.
+  // browser builder in embed/widgets/chart-options.ts so thumbnails match.
   if (config.gaugeStyle === 'ring') {
-    const ringColor = palette[0]
+    const ringColor = solid || palette[0]
     return {
       backgroundColor: 'transparent',
       animation: false,
       series: [{
         type: 'gauge', min, max,
         startAngle: 90, endAngle: -270,
-        progress: { show: true, width: 12, roundCap: true, itemStyle: { color: ringColor } },
-        axisLine: { lineStyle: { width: 12, color: [[1, 'rgba(148,163,184,0.18)']] } },
+        progress: { show: true, width: 12, roundCap: progressRound, itemStyle: { color: grad ? GAUGE_CLEAR : ringColor } },
+        axisLine: { roundCap: axisRound, lineStyle: { width: 12, color: grad ? gaugeArcStops(grad, frac, 0, GAUGE_CLEAR) : [[1, GAUGE_TRACK]] } },
         pointer: { show: false },
         axisTick: { show: false },
         splitLine: { show: false },
         axisLabel: { show: false },
-        detail: { fontSize: 18, fontWeight: 700, offsetCenter: [0, 0],
+        detail: { fontSize: gaugeTextSize(config, 18), fontWeight: 700, offsetCenter: [0, 0],
                   formatter: (v) => `${Number(v).toFixed(2)}%` },
         title: { show: false },
         data: [{ value: Math.max(min, Math.min(max, value)) }],
-      }],
+      }, ...(grad ? [gaugeUnderlay(grad, { min, max, startAngle: 90, endAngle: -270, width: 12, frac, round: axisRound })] : [])],
     }
   }
   return {
@@ -747,10 +935,27 @@ function buildGauge(colMap, valueCol, props = {}, config = {}) {
     animation: false,
     series: [{
       type: 'gauge', min, max,
+      splitNumber,
       data: [{ value }],
-      axisLabel: { fontSize: 10 },
+      // Banded dial like embed's default needle (theme bands come from the
+      // default palette, as there); any arc key swaps in a neutral track +
+      // the filled-to-value arc.
+      progress: grad
+        ? { show: true, width: 14, roundCap: progressRound, itemStyle: { color: GAUGE_CLEAR } }
+        : solid
+          ? { show: true, width: 14, roundCap: progressRound, itemStyle: { color: solid } }
+          : { show: true, width: 14, roundCap: progressRound },
+      axisLine: { roundCap: axisRound, lineStyle: { width: 14, color: grad
+        ? gaugeArcStops(grad, frac, 0, GAUGE_CLEAR)
+        : solid
+          ? [[1, GAUGE_TRACK]]
+          : [[0.5, PALETTE[3]], [0.8, PALETTE[1]], [1, PALETTE[2]]] } },
+      axisLabel: {
+        fontSize: gaugeTextSize(config, 10),
+        formatter: gaugeScaleLabelFormatter({ min, max, splitNumber, format: config.yAxis?.format }),
+      },
       detail: { fontSize: 18 },
-    }],
+    }, ...(grad ? [gaugeUnderlay(grad, { min, max, startAngle: 225, endAngle: -45, width: 14, frac, round: axisRound })] : [])],
   }
 }
 
@@ -761,11 +966,12 @@ function buildGauge(colMap, valueCol, props = {}, config = {}) {
  * @param {object} colMap   – Column data as { colName: any[] }.
  * @returns {object}        – ECharts option object.
  */
-function buildChartOption(widget, colMap) {
+export function buildChartOption(widget, colMap) {
   const chartType = (widget.chart_type || 'bar').toLowerCase()
   const enc = widget.encoding || {}
   const props = widget.props || {}
-  const config = widget.config || {}
+  // Excluded types build from a copy without palettePreset (chart-palettes.mjs).
+  const config = presetConfigFor(chartType, widget.config || {})
   const xCol = enc.x || ''
   const yCol = enc.y || ''
   const colorCol = enc.color || ''
@@ -798,7 +1004,7 @@ function buildChartOption(widget, colMap) {
     // has none on disk we still fall through to the placeholder rather than
     // draw some other chart in its place.
     case 'map':         option = ensureMapRegistered(config.map) ? buildMap(colMap, enc, config) : null; break
-    case 'hbar':    option = buildHBar(colMap, xCol, yCol, config); break
+    case 'hbar':    option = buildHBar(colMap, xCol, yCol, colorCol, config); break
     case 'gauge':   option = buildGauge(colMap, enc.value || yCol, props, config); break
     case 'combo':   option = buildCombo(colMap, enc, config); break
     default:        option = buildBar(colMap, xCol, yCol, colorCol, config)
@@ -850,22 +1056,16 @@ function renderChart(widget, colMap, width, height, theme = 'light') {
   // A chart's `config.title` / `config.subtitle` were dropped entirely by the
   // server builders, so a titled chart came out of a thumbnail or a PDF
   // untitled. Emitted here, once, rather than in each per-type builder — the
-  // title is chrome around the plot, not part of any series.
+  // title is chrome around the plot, not part of any series. Built by the same
+  // function as the browser's titleConfig, so custom title styling (and the
+  // map colour scale's clearance below it) match the live chart.
   const cfg = widget.config || {}
-  const titleText = typeof cfg.title === 'string' ? cfg.title : cfg.title?.text
-  const subtitleText = typeof cfg.subtitle === 'string' ? cfg.subtitle : undefined
-  if (titleText || subtitleText) {
-    option.title = {
-      text: titleText || '',
-      subtext: subtitleText || '',
-      left: 4,
-      top: 2,
-      textStyle: { color: titleColor, fontSize: 13, fontWeight: 600 },
-      subtextStyle: { color: axisColor, fontSize: 11 },
-    }
+  const title = buildChartTitleOption(cfg, { titleColor, subtitleColor: axisColor })
+  if (title) {
+    option.title = title
     // Give the plot room for it, the way baseFrame does in the browser builder.
     if (option.grid) {
-      option.grid = { ...option.grid, top: Math.max(option.grid.top ?? 0, subtitleText ? 56 : 36) }
+      option.grid = { ...option.grid, top: Math.max(option.grid.top ?? 0, title.subtext ? 56 : 36) }
     }
   }
   // `radiusAxis` carries the ring labels on a radial bar, which are the only
@@ -882,9 +1082,14 @@ function renderChart(widget, colMap, width, height, theme = 'light') {
     }
   }
   if (option.legend) option.legend = { ...option.legend, textStyle: { color: axisColor } }
+  // A map's colour scale carries min/max labels; theme them like legend text.
+  if (option.visualMap && !Array.isArray(option.visualMap)) {
+    option.visualMap = { ...option.visualMap, textStyle: { color: axisColor } }
+  }
   const chart = echartsInit(null, null, { renderer: 'svg', ssr: true, width, height })
   try {
-    chart.setOption(option)
+    // Same rule as the browser builder: nothing spec-supplied is drawn as markup.
+    chart.setOption(scrubRenderedHtml(option))
     return chart.renderToSVGString()
   } finally {
     chart.dispose()
@@ -970,8 +1175,9 @@ function resolveColor(value, theme, fallback = null) {
   }
   // Anything containing a var()/color-mix we can't statically resolve.
   if (/var\(|color-mix\(/i.test(s)) return fallback
-  // A plain colour: hex, rgb(), hsl(), or a named colour.
-  return s
+  // A plain colour: hex, rgb(), hsl(), or a named colour — and nothing else,
+  // because the value is written into SVG attributes.
+  return safeColor(s) ?? fallback
 }
 
 /**
@@ -1314,8 +1520,11 @@ function buildMap(colMap, enc, config) {
   const max = finite.length ? Math.max(...finite) : 1
   return {
     visualMap: {
-      type: 'continuous', show: false,
+      // Same as the embed: the scale shows unless legend:false, and only the
+      // control hides — the visualMap still paints the regions.
+      type: 'continuous', show: config.legend !== false,
       min, max: max > min ? max : min + 1,
+      ...mapVisualMapLayout(config),
       inRange: { color: [config.lowColor || '#e5e7eb', config.highColor || '#2a78d6'] },
     },
     series: [{
@@ -1705,7 +1914,18 @@ async function main() {
   process.stdout.write(JSON.stringify({ widgets: results }) + '\n')
 }
 
-main().catch(err => {
-  process.stderr.write(`[echarts-ssr] fatal: ${err.message}\n${err.stack}\n`)
-  process.exit(1)
-})
+// Run only when executed (`node scripts/render/echarts-ssr.mjs`), not when a
+// test imports buildChartOption. Compare real paths: Node builds
+// import.meta.url from the realpath, but the caller may pass a path through a
+// symlink / junction. Case-insensitive: Windows drive letters vary.
+function realPathOrResolved(p) {
+  try { return realpathSync(p) } catch { return resolve(p) }
+}
+const invokedPath = process.argv[1] ? realPathOrResolved(process.argv[1]) : ''
+const isMain = invokedPath.toLowerCase() === realPathOrResolved(fileURLToPath(import.meta.url)).toLowerCase()
+if (isMain) {
+  main().catch(err => {
+    process.stderr.write(`[echarts-ssr] fatal: ${err.message}\n${err.stack}\n`)
+    process.exit(1)
+  })
+}

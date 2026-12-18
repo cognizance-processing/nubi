@@ -607,6 +607,272 @@ def apply_dashboard_filters(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Read-only enforcement
+# ---------------------------------------------------------------------------
+#
+# "The top-level statement is a SELECT" is not the same as "this only reads".
+# A SELECT can carry a data-modifying CTE, write its result somewhere (INTO),
+# take row locks, or call a function that reads files, opens network
+# connections or stalls a worker.  The whole tree is checked, not just its root.
+
+_WRITE_NODE_NAMES = (
+    "Insert", "Update", "Delete", "Merge", "Create", "Drop", "Alter", "AlterTable",
+    "TruncateTable", "Command", "Copy", "Set", "Use", "Pragma", "Attach", "Detach",
+    "Transaction", "Commit", "Rollback", "Grant", "Into", "Lock", "LoadData", "Export",
+)
+_WRITE_NODES: tuple[type, ...] = tuple(
+    getattr(exp, name) for name in _WRITE_NODE_NAMES if hasattr(exp, name)
+)
+
+_DENIED_FUNCTIONS = frozenset(
+    {
+        # files and directories
+        "pg_stat_file", "load_file", "glob", "sniff_csv", "parquet_scan", "st_read",
+        "iceberg_scan", "delta_scan", "sqlite_scan", "file", "getenv", "openrowset",
+        "opendatasource", "openquery", "bulk",
+        # other databases / the network
+        "postgres_scan", "mysql_scan", "postgres_query", "mysql_query", "url", "remote",
+        "remotesecure", "s3", "hdfs", "jdbc", "odbc", "executable", "http_get", "http_post",
+        # stalling or controlling the server
+        "sleep", "benchmark", "get_lock", "set_config", "pg_terminate_backend",
+        "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_advisory_lock",
+        "pg_advisory_xact_lock", "waitfor",
+        # running SQL from a string
+        "query_to_xml", "query_to_xml_and_xmlschema", "database_to_xml", "table_to_xml",
+        "cursor_to_xml", "query", "query_table",
+    }
+)
+_DENIED_FUNCTION_PREFIXES = (
+    "read_", "pg_read_", "pg_ls_", "pg_file_", "lo_", "dblink", "pg_sleep", "xp_", "sys_e",
+    "utl_", "dbms_",
+)
+_PATHLIKE_TABLE = re.compile(r"[/\\]|://|\.(csv|tsv|txt|json|ndjson|parquet|pq|xlsx|db|duckdb|sqlite)$", re.I)
+
+
+def _function_name(node: exp.Expression) -> str:
+    if isinstance(node, exp.Anonymous):
+        return str(node.this or "").lower()
+    try:
+        return node.sql_name().lower()
+    except Exception:  # noqa: BLE001
+        return type(node).__name__.lower()
+
+
+def assert_read_only(tree: exp.Expression) -> None:
+    """Raise ``AppError("UNSUPPORTED_QUERY", 400)`` unless *tree* only reads.
+
+    Rejects data-modifying or DDL nodes anywhere in the tree (including inside
+    CTEs), ``SELECT ... INTO``, row-locking clauses, functions that reach the
+    filesystem, the network or other databases or that stall the server, and
+    "tables" that are really file paths.
+    """
+
+    def _refuse(what: str) -> AppError:
+        return AppError(
+            "UNSUPPORTED_QUERY",
+            f"Only read-only SELECT statements are supported ({what} is not allowed).",
+            status=400,
+        )
+
+    for node in tree.walk():
+        if isinstance(node, _WRITE_NODES):
+            raise _refuse(type(node).__name__.upper())
+        if isinstance(node, exp.Select) and (node.args.get("locks") or node.args.get("into")):
+            raise _refuse("INTO / FOR UPDATE")
+        if isinstance(node, exp.Func):
+            name = _function_name(node)
+            if name in _DENIED_FUNCTIONS or name.startswith(_DENIED_FUNCTION_PREFIXES):
+                raise _refuse(f"function {name}()")
+        if isinstance(node, exp.Table):
+            this = node.this
+            if isinstance(this, (exp.Identifier, exp.Literal)) and _PATHLIKE_TABLE.search(
+                str(this.this or "")
+            ):
+                raise _refuse("reading a file as a table")
+
+
+# ---------------------------------------------------------------------------
+# Row-level security injection
+# ---------------------------------------------------------------------------
+
+
+# Table functions that only compute rows from their arguments.  Anything else
+# in a FROM clause may read a table the planner cannot see, so it is refused
+# for callers with row policies.
+_ROW_GENERATORS: frozenset[str] = frozenset(
+    {
+        "generate_series", "explodinggenerateseries", "exploding_generate_series", "range",
+        "generator", "generate_array", "generate_date_array", "generate_timestamp_array",
+        "unnest", "explode", "explode_outer", "posexplode", "posexplode_outer", "flatten",
+        "inline", "stack",
+        "json_each", "json_each_text", "jsonb_each", "jsonb_each_text",
+        "json_array_elements", "json_array_elements_text",
+        "jsonb_array_elements", "jsonb_array_elements_text",
+        "json_object_keys", "jsonb_object_keys",
+        "regexp_split_to_table", "string_to_table", "string_split", "split_to_table",
+    }
+)
+# Dialects whose WHERE resolves a name to a SELECT-list alias before a column.
+_ALIAS_FIRST_DIALECTS: frozenset[str] = frozenset({"clickhouse"})
+
+
+def _policy_refusal(what: str) -> AppError:
+    return AppError(
+        "UNSUPPORTED_QUERY",
+        f"{what} is not supported for callers with row-level policies.",
+        status=400,
+    )
+
+
+def _same_name_as_written(table: exp.Table, block_scope: Any) -> bool:
+    """True when *table* names the CTE behind *block_scope* exactly as it was
+    defined: same text and same quoting.  Anything else is not provably the
+    same object once the engine applies its own identifier folding."""
+    cte = block_scope.expression.parent
+    alias = cte.args.get("alias") if isinstance(cte, exp.CTE) else None
+    defined = alias.this if alias is not None else None
+    used = table.this
+    if not isinstance(defined, exp.Identifier) or not isinstance(used, exp.Identifier):
+        return False
+    return defined.this == used.this and bool(defined.quoted) == bool(used.quoted)
+
+
+def _is_row_generator(node: exp.Expression | None) -> bool:
+    return isinstance(node, exp.Func) and _function_name(node) in _ROW_GENERATORS
+
+
+def inject_row_policies(
+    tree: exp.Expression, policies: dict[str, Any], dialect: str
+) -> list[str]:
+    """Add every policy predicate to EVERY query block that reads a base table.
+
+    Filtering only the outermost SELECT is not enough: a derived table, a CTE,
+    a UNION arm or a scalar subquery can read the protected table in a block
+    of its own and hand the rows upward under a different shape (dropping or
+    faking the policy column).  So each block that selects from a physical
+    table gets the predicates itself; blocks that only read other blocks need
+    none, because what they read is already filtered.
+
+    The rule is "filtered or refused": after the predicates are placed, every
+    table reference in the tree must be accounted for — a base table inside a
+    block that received the predicates, a reference to another (already
+    filtered) block, or a function that only computes rows from its arguments.
+    Anything else raises ``UNSUPPORTED_QUERY``: statements that are not SELECT
+    blocks, joins whose joined side the block's WHERE cannot see, pivoted
+    tables, dynamically named tables, and table functions that may read data.
+
+    A base table may not be given a column-renaming alias (``t AS x(a, b)``)
+    while policies apply — that would rename the policy column out from under
+    its predicate.
+
+    Mutates *tree* in place and returns the rendered predicates (for logging).
+    """
+    if not policies:
+        return []
+
+    from sqlglot.optimizer.scope import Scope, traverse_scope  # noqa: PLC0415
+
+    predicates: list[exp.Expression] = []
+    for col_name, col_value in sorted(policies.items()):
+        predicates.extend(_make_rls_predicates(col_name, col_value))
+    rendered = [p.sql(dialect=dialect) for p in predicates]
+    policy_columns = {str(c).casefold() for c in policies}
+
+    # Scope analysis is lazy and raises on shapes it cannot model; anything it
+    # cannot reason about is refused, never passed through.
+    try:
+        scopes = traverse_scope(tree)
+        accounted: set[int] = set()  # id() of every exp.Table known to be safe
+        blocks: list[tuple[exp.Select, list[exp.Table], bool]] = []
+        for scope in scopes:
+            block = scope.expression
+            if isinstance(block, exp.TableFromRows) and not _is_row_generator(block.this):
+                raise _policy_refusal("A table function")
+            if isinstance(block, exp.Lateral) and not (
+                isinstance(block.this, exp.Subquery) or _is_row_generator(block.this)
+            ):
+                raise _policy_refusal("A table function")
+
+            # References to another block (CTE / derived table) read filtered rows
+            # — provided the engine reads the name the same way.  Engines fold
+            # unquoted names, so a quoted block name and an unquoted reference
+            # (or the reverse) may be a block here and a real table there.
+            for table in scope.tables:
+                source = scope.sources.get(table.alias_or_name)
+                if not isinstance(source, Scope):
+                    continue
+                if not _same_name_as_written(table, source):
+                    raise _policy_refusal(
+                        "Referring to a named query block with different quoting than it was defined with"
+                    )
+                accounted.add(id(table))
+
+            base_tables: list[exp.Table] = []
+            other_sources = False
+            for _name, (node, source) in scope.selected_sources.items():
+                if not isinstance(source, exp.Table):
+                    other_sources = True
+                    continue
+                if _is_row_generator(source.this):
+                    accounted.add(id(source))
+                    other_sources = True
+                    continue
+                if not isinstance(source.this, exp.Identifier) or not isinstance(block, exp.Select):
+                    raise _policy_refusal("Reading from a table function or a dynamically named table")
+                alias = source.args.get("alias")
+                if alias is not None and alias.args.get("columns"):
+                    raise _policy_refusal("Renaming a table's columns in its alias")
+                if source.args.get("pivots"):
+                    raise _policy_refusal("Pivoting a table directly (wrap it in a subquery)")
+                base_tables.append(source)
+                accounted.add(id(source))
+
+            if not base_tables or any(block is b for b, _t, _o in blocks):
+                continue
+            if block.args.get("match"):
+                raise _policy_refusal("MATCH_RECOGNIZE over a table")
+            if dialect in _ALIAS_FIRST_DIALECTS:
+                for projection in block.expressions:
+                    if (
+                        isinstance(projection, exp.Alias)
+                        and projection.alias.casefold() in policy_columns
+                        and not (
+                            isinstance(projection.this, exp.Column)
+                            and projection.this.name.casefold() == projection.alias.casefold()
+                        )
+                    ):
+                        raise _policy_refusal("Giving an output column the name of a policy column")
+            blocks.append((block, base_tables, other_sources))
+
+        # Filtered or refused: no table reference may be left unaccounted for.
+        for table in tree.find_all(exp.Table):
+            if id(table) not in accounted:
+                raise _policy_refusal(
+                    "Reading a table through this construct (SEMI/ANTI join, SUMMARIZE, "
+                    "DESCRIBE, PIVOT statement or similar)"
+                )
+    except AppError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise _policy_refusal("This query shape") from exc
+
+    for block, base_tables, other_sources in blocks:
+        # One base table next to derived sources: pin the predicate to the
+        # table so a derived column of the same name cannot stand in for it.
+        qualifier = (
+            base_tables[0].alias_or_name if other_sources and len(base_tables) == 1 else None
+        )
+        for predicate in predicates:
+            placed = predicate.copy()
+            if qualifier:
+                for column in placed.find_all(exp.Column):
+                    if not column.table:
+                        column.set("table", exp.to_identifier(qualifier))
+            block.where(placed, copy=False)
+    return rendered
+
+
 def plan(
     sql: str,
     claims: dict[str, Any] | None = None,
@@ -702,6 +968,9 @@ def plan(
             status=400,
         )
 
+    # ── 2b. The WHOLE tree must be read-only, not just its root ─────────────
+    assert_read_only(tree)
+
     # ── 3. Apply projection (via optimizer) ─────────────────────────────────
     if projection:
         tree = prune_projection(tree, projection)
@@ -716,14 +985,11 @@ def plan(
     if isinstance(raw_policies, dict):
         policies = raw_policies
 
-    injected_predicates: list[str] = []
-    for col_name, col_value in sorted(policies.items()):
-        # Dispatch to shape-aware builder: scalar→EQ, list→IN, dict→range band.
-        # All paths produce AST nodes — never string concatenation.
-        pred_nodes = _make_rls_predicates(col_name, col_value)
-        for pred_node in pred_nodes:
-            tree = tree.where(pred_node)
-            injected_predicates.append(pred_node.sql(dialect=dialect))
+    # Every query block that reads a base table gets the predicates — see
+    # inject_row_policies for why the outermost WHERE alone is not enough.
+    if policies:
+        tree = tree.copy()  # never mutate the cached parse tree
+    injected_predicates: list[str] = inject_row_policies(tree, policies, dialect)
 
     # ── 6. Inject dashboard filters (AST-level, scope-aware; see
     #      apply_dashboard_filters for why this differs from RLS above) ──────

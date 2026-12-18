@@ -107,7 +107,18 @@ def format_alert_text(event: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _org_integration_channels(org_id: str) -> list[Any]:
+def _alert_sender() -> Any:
+    """Email transport for alerts: ``get_default_sender(purpose="alert")``.
+
+    SMTP when ``SMTP_HOST`` is set and ``EMAIL_ALLOWED_PURPOSES`` allows
+    ``alert``; otherwise a ``NullSender`` (recorded, not delivered).
+    """
+    from app.jobs.report import get_default_sender  # noqa: PLC0415
+
+    return get_default_sender(purpose="alert")
+
+
+def _org_integration_channels(org_id: str, sender: Any = None) -> list[Any]:
     """Resolve the org's connected-integration channels (best-effort, sync).
 
     ``channels_for_org`` is async; drive it to completion so the synchronous
@@ -123,7 +134,7 @@ def _org_integration_channels(org_id: str) -> list[Any]:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(channels_for_org(org_id))
+            return asyncio.run(channels_for_org(org_id, sender=sender))
         logger.debug(
             "alerts: running loop present — skipping inline org integration "
             "resolution for org %s.",
@@ -148,9 +159,14 @@ def _get_configured_channels(org_id: str | None = None) -> list[Any]:
     incomplete.  Always returns at least a NullChannel so that alert
     delivery is safe in unconfigured environments.
     """
-    from app.notify.channels import get_channel, NullChannel  # local to avoid circular
+    from app.notify.channels import (  # local to avoid circular
+        NullChannel,
+        dedupe_email_channels,
+        get_channel,
+    )
 
     channels: list[Any] = []
+    sender: Any = None
 
     try:
         from app.config import get_settings  # noqa: PLC0415
@@ -159,9 +175,11 @@ def _get_configured_channels(org_id: str | None = None) -> list[Any]:
 
         # ── Email ────────────────────────────────────────────────────────────
         email_recipient = getattr(settings, "ALERT_EMAIL_RECIPIENT", "") or ""
+        if email_recipient or org_id:
+            sender = _alert_sender()
         if email_recipient:
             channels.append(
-                get_channel("email", {"recipient": email_recipient})
+                get_channel("email", {"recipient": email_recipient, "sender": sender})
             )
 
     except Exception as exc:  # noqa: BLE001
@@ -169,7 +187,10 @@ def _get_configured_channels(org_id: str | None = None) -> list[Any]:
 
     # ── Per-org connected integrations (additive) ──────────────────────────
     if org_id:
-        channels.extend(_org_integration_channels(str(org_id)))
+        channels.extend(_org_integration_channels(str(org_id), sender))
+
+    # App recipient + org integration can be the same inbox: send once.
+    channels = dedupe_email_channels(channels)
 
     if not channels:
         channels.append(NullChannel())
@@ -209,7 +230,13 @@ def notify_alert(
 
     for ch in _channels:
         try:
-            ch.send(text, image_png)
+            # Email channels render the structured event as HTML; any other
+            # channel (incl. host-supplied ones) keeps the plain ``send``.
+            send_alert = getattr(ch, "send_alert", None)
+            if callable(send_alert):
+                send_alert(event, text, image_png)
+            else:
+                ch.send(text, image_png)
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "alerts: channel %s failed to deliver: %s",

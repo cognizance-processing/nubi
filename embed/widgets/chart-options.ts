@@ -38,11 +38,14 @@
  *   legend:    boolean | { show, position: 'top'|'bottom'|'left'|'right', ... },
  *   tooltip:   boolean | { ...echarts tooltip, valueFormat: FormatSpec },
  *   palette:   string[] | string,        // custom colors; string -> theme token key
+ *   palettePreset: string,               // 'palette1'…'palette16' (custom palette wins)
  *   stack:     boolean | 'normal' | 'percent',   // bar/area/combo-bar stacking (percent = 100%)
  *   orientation: 'vertical' | 'horizontal',
  *   smooth:    boolean,                   // line/area/fan
  *   areaOpacity: number,                  // 0..1
- *   dataLabels: boolean | { show, format: FormatSpec, position },
+ *   dataLabels: boolean | { show, format: FormatSpec, position, avoidOverlap },
+ *                   avoidOverlap: true moves line/scatter labels apart where two
+ *                   would overlap (see clearLabelTop); off by default.
  *   animation: boolean,
  *   grid:      object,                    // echarts grid override (margins)
  *   xAxis:     AxisSpec,
@@ -50,16 +53,31 @@
  *   y2Axis:    AxisSpec,                  // secondary / dual y-axis
  *   referenceLines: ReferenceLine[],      // markLine entries (e.g. targets)
  *   annotations:    Annotation[],         // markPoint entries
+ *   donutHolePercent: number,             // donut only: hole diameter as % of the ring's
+ *                   outer diameter, 0..95 (clamped). Same scale as Apex
+ *                   plotOptions.pie.donut.size, so legacy values copy across
+ *                   as-is: inner radius = 72% * n / 100, outer stays 72%.
+ *                   Unset -> ['48%', '72%'] (≈ 67). See donutRadius.
  *   centerLabel:    boolean | { text?, format?, fontSize?, color?, index? },  // pie/donut
  *                   only: a big centered number/label (e.g. "97.4%"). text
  *                   defaults to the `index`-th segment's share (default 0 —
  *                   the first/meaningful slice of a value+remainder ring),
  *                   formatted via `format` (FormatSpec) or a plain "N.N%".
+ *                   Centred on the ring (series center), so it follows hole size.
  *   barMaxWidth: number | null,           // bar/combo: cap bar width; null = no cap
  *   lineAxis:  'left' | 'right',          // combo: axis the lines read from (default right)
  *   lineColors: string[],                 // combo: line colours, independent of the bars
  *   symbolSize: number,                   // combo: size of the filled points on its lines
  *   fontFamily: string,                   // canvas text family; default the page's body font
+ *   gaugeStyle: 'needle' | 'ring',        // gauge: banded needle dial (default) or progress ring
+ *   gaugeArcGradient: boolean,            // gauge: fill the arc with a low->high gradient
+ *   gaugeArcStart: string,                // gauge: gradient start colour (low end)
+ *   gaugeArcEnd:   string,                // gauge: gradient end colour (high end)
+ *   gaugeArcColor: string,                // gauge: solid arc colour when not a gradient.
+ *                   Any arc key set -> the needle drops its 3 theme bands for a
+ *                   neutral track + the filled-to-value arc in this colour.
+ *   gaugeArcCaps: 'flat' | 'round',       // gauge: arc end shape. Unset (Auto) -> gradient
+ *                   flat; ring round; needle square (see resolveGaugeArcCaps).
  *   locale:    string,                    // BCP-47 locale for number formatting
  *   echarts:   object,                    // raw echarts option, deep-merged last
  *   ...any other top-level echarts option keys (deep-merged, config wins)
@@ -76,6 +94,11 @@
  * Annotation = { x, y, label, color }
  */
 
+import { scrubRenderedHtml } from '../../scripts/render/option-scrub.mjs'
+import { presetPalette, presetConfigFor } from '../../scripts/render/chart-palettes.mjs'
+import { safePalette, hexWithAlpha } from '../../scripts/render/colors.mjs'
+import { mapVisualMapLayout } from '../../scripts/render/map-title-clearance.mjs'
+import { buildChartTitleOption } from '../../scripts/render/chart-title-from-config.mjs'
 import { humaniseColumn } from './column-labels.js'
 
 // ---------------------------------------------------------------------------
@@ -334,7 +357,12 @@ function resolveTheme(theme) {
 }
 
 function resolvePalette(config, theme) {
-  if (Array.isArray(config.palette) && config.palette.length) return config.palette
+  // Same order as echarts-ssr.mjs: valid custom colours, then preset. A custom
+  // array with no valid colour (or empty) does not block the preset.
+  const custom = safePalette(config.palette, null)
+  if (custom) return custom
+  const preset = presetPalette(config)
+  if (preset) return preset
   if (typeof config.palette === 'string' && theme[config.palette]) return [theme[config.palette]]
   return theme.palette
 }
@@ -372,23 +400,10 @@ function legendConfig(config, theme, { singleSeries = false, hasTitle = false } 
   return base
 }
 
+// The title is built by the module the SSR export also uses, so a PNG/PDF
+// draws it (and the map colour-scale clears it) exactly as the canvas does.
 function titleConfig(config, theme) {
-  const title = config.title
-  const subtext = config.subtitle
-  if (!title && !subtext) return undefined
-  if (typeof title === 'string' || title == null) {
-    // Left-aligned by default — matches how premium analytics products anchor a
-    // card's title to its reading edge. Object-form titles pass through untouched.
-    return {
-      text: title || '',
-      subtext: subtext || '',
-      left: 4,
-      top: 2,
-      textStyle: { color: theme.fg, fontSize: 13, fontWeight: 600 },
-      subtextStyle: { color: theme.fgMuted, fontSize: 11 },
-    }
-  }
-  return title // object form passed through
+  return buildChartTitleOption(config, { titleColor: theme.fg, subtitleColor: theme.fgMuted })
 }
 
 /**
@@ -525,6 +540,221 @@ function buildMarkPoint(config, theme) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Data labels that keep clear of each other (`dataLabels.avoidOverlap`)
+// ---------------------------------------------------------------------------
+//
+// Two lines with close values put their numbers on top of each other. ECharts'
+// own `labelLayout.moveOverlap: 'shiftY'` does not help on a line chart: it
+// treats every label in the chart as one column and scatters them far from
+// their points. On a category axis the numbers of one category are arranged
+// together instead (planColumn): in the same order as their points, each as
+// close as it can be to its spot above its point, none on top of another and
+// none under the axis line. Anywhere else (numeric x, stacked or log values)
+// each label simply steps clear of the ones already drawn (clearLabelTop).
+// Only labels drawn above their points (the default) are moved.
+
+/** A placed label: its box in chart pixels (y grows down) and its point's y. */
+export interface LabelBox { x: number; y: number; width: number; height: number; pointY: number }
+
+const LABEL_GAP = 1 // px between two labels
+
+function boxesOverlap(a, b) {
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+/**
+ * Top edge for a label `width` x `height` at `x`, whose point spans
+ * `pointTop`..`pointBottom`, that covers none of `placed`. It starts
+ * `distance` px above the point and only ever moves one way: up past labels of
+ * lower points, or under its own point and on down past labels of higher ones.
+ * If going up would leave the chart (y < 0), it goes down instead.
+ */
+export function clearLabelTop(placed: LabelBox[], x: number, width: number, height: number,
+  pointTop: number, pointBottom: number, distance = 5): number {
+  const pointY = (pointTop + pointBottom) / 2
+  const walk = (forceDown: boolean) => {
+    let top = pointTop - distance - height
+    let dir = 0 // -1 up, 1 down, 0 not moved yet
+    for (let n = 0; n <= placed.length + 1; n++) {
+      const box = { x, y: top, width, height }
+      const hit = placed.find((p) => boxesOverlap(box, p))
+      if (!hit) return top
+      if (dir === 0) {
+        dir = forceDown || hit.pointY <= pointY ? 1 : -1
+        if (dir === 1) { top = pointBottom + distance; continue }
+      }
+      top = dir === 1 ? hit.y + hit.height + LABEL_GAP : hit.y - LABEL_GAP - height
+    }
+    return top
+  }
+  const top = walk(false)
+  return top < 0 ? walk(true) : top
+}
+
+/** One label in a category's column: where its point is, and its height. */
+export interface ColumnLabel { key: string; pointTop: number; height: number; fixedTop?: number }
+
+/**
+ * Label tops (px) for one category: in the order of their points, top to
+ * bottom, at least `gap` apart, each as near as possible to `distance` px above
+ * its point (least squares: pool-adjacent-violators on the gap-adjusted tops),
+ * then moved up off the axis line at `bottom` and down from `top`. A label with
+ * `fixedTop` is already drawn there: it does not move and the others go round it.
+ */
+export function planColumn(labels: ColumnLabel[],
+  { distance = 5, gap = LABEL_GAP, bottom = Infinity, top = 0 } = {}): Map<string, number> {
+  const list = labels.map((l, i) => ({ ...l, i })).sort((a, b) => a.pointTop - b.pointTop || a.i - b.i)
+  const n = list.length
+  const offset: number[] = []
+  let run = 0
+  for (const l of list) { offset.push(run); run += l.height + gap }
+  // Blocks of labels that sit edge to edge: weight, weighted sum, last index.
+  const blocks: Array<{ w: number; sum: number; end: number }> = []
+  list.forEach((l, i) => {
+    const fixed = l.fixedTop != null
+    const want = (fixed ? l.fixedTop : l.pointTop - distance - l.height) - offset[i]
+    const w = fixed ? 1e6 : 1
+    blocks.push({ w, sum: w * want, end: i })
+    while (blocks.length > 1) {
+      const b = blocks[blocks.length - 1]
+      const a = blocks[blocks.length - 2]
+      if (a.sum / a.w <= b.sum / b.w) break
+      blocks.splice(blocks.length - 2, 2, { w: a.w + b.w, sum: a.sum + b.sum, end: b.end })
+    }
+  })
+  const tops: number[] = new Array(n)
+  let start = 0
+  for (const b of blocks) {
+    for (let i = start; i <= b.end; i++) tops[i] = b.sum / b.w + offset[i]
+    start = b.end + 1
+  }
+  list.forEach((l, i) => { if (l.fixedTop != null) tops[i] = l.fixedTop })
+  // Off the axis line, then below the top edge (wins if there is not room for both).
+  for (let i = n - 1; i >= 0; i--) {
+    if (list[i].fixedTop != null) continue
+    const limit = (i === n - 1 ? bottom : tops[i + 1] - gap) - list[i].height
+    if (tops[i] > limit) tops[i] = limit
+  }
+  for (let i = 0; i < n; i++) {
+    if (list[i].fixedTop != null) continue
+    const limit = i === 0 ? top : tops[i - 1] + list[i - 1].height + gap
+    if (tops[i] < limit) tops[i] = limit
+  }
+  return new Map(list.map((l, i) => [l.key, tops[i]]))
+}
+
+/**
+ * What a chart's line values are, for planning a category's labels before all
+ * of them are drawn: per series, its value at each category (null = no point),
+ * its y-axis, and whether its labels are planned. Null when the plan cannot
+ * know where points land (not a category x-axis, stacked, log or inverted axis).
+ */
+export interface LabelPlanData { values: Array<Array<number | null>>; axisOf: number[]; planned: boolean[]; floorOf: number[] }
+
+function labelPlanData(option, planned: boolean[]): LabelPlanData | null {
+  const x = Array.isArray(option.xAxis) ? option.xAxis[0] : option.xAxis
+  if (!x || x.type !== 'category') return null
+  const yAxes = Array.isArray(option.yAxis) ? option.yAxis : [option.yAxis]
+  const values: Array<Array<number | null>> = []
+  const axisOf: number[] = []
+  const floorOf: number[] = []
+  for (let i = 0; i < option.series.length; i++) {
+    const s = option.series[i]
+    const axis = s.yAxisIndex || 0
+    axisOf.push(axis)
+    const vals = (Array.isArray(s.data) ? s.data : []).map((d) => {
+      const v = isDeepObject(d) ? d.value : d
+      return typeof v === 'number' && Number.isFinite(v) ? v : null
+    })
+    if (planned[i]) {
+      const y = yAxes[axis] || {}
+      if (s.stack || y.type === 'log' || y.inverse) return null
+      if ((s.data || []).some((d) => Array.isArray(d) || (isDeepObject(d) && Array.isArray(d.value)))) return null
+    }
+    values.push(vals)
+    // Lowest value drawn on each axis (0 if none lower): its line is the floor for labels.
+    for (const v of vals) if (v != null && v < (floorOf[axis] ?? 0)) floorOf[axis] = v
+    if (floorOf[axis] == null) floorOf[axis] = 0
+  }
+  return { values, axisOf, planned, floorOf }
+}
+
+/**
+ * One `labelLayout` callback for every labelled line/scatter series of a chart,
+ * so labels keep clear of each other across series. ECharts calls it once per
+ * label, series by series, on every render and resize; a label seen twice means
+ * a new pass, so everything learned starts again. Positions come from the point
+ * (`rect`), not the label (`labelRect` can still carry the last pass's shift).
+ *
+ * With `plan`, the first two points of an axis give its value -> pixel scale,
+ * so each label's whole category can be laid out (planColumn) with the labels
+ * still to come where their points will be; a point off the scale (by more
+ * than 1.5 px) stops that for its axis. Without it, or until then, a label steps
+ * clear of the labels already drawn (clearLabelTop).
+ */
+export function avoidOverlapLabelLayout(plan: LabelPlanData | null = null) {
+  let placed: LabelBox[] = []
+  let drawn = new Map<string, { top: number; pointTop: number }>()
+  let scale = new Map<number, { a: number; b: number } | null>() // null: not linear, do not plan
+  let first = new Map<number, { v: number; y: number }>()
+  const seen = new Set<string>()
+  return (p) => {
+    const key = `${p.seriesIndex}:${p.dataIndex}`
+    if (seen.has(key)) {
+      seen.clear(); placed = []; drawn = new Map(); scale = new Map(); first = new Map()
+    }
+    seen.add(key)
+    const point = p.rect
+    const label = p.labelRect
+    if (!point || !label || !p.text) return {}
+    const width = label.width
+    const height = label.height
+    const x = point.x + point.width / 2 - width / 2
+    const pointY = point.y + point.height / 2
+    const defaultTop = point.y - 5 - height
+    let top: number | undefined
+    const v = plan ? plan.values[p.seriesIndex]?.[p.dataIndex] ?? null : null
+    if (plan && v != null && plan.planned[p.seriesIndex]) {
+      const axis = plan.axisOf[p.seriesIndex]
+      let m = scale.get(axis)
+      if (m === undefined) {
+        const f = first.get(axis)
+        if (!f) first.set(axis, { v, y: pointY })
+        else if (f.v !== v) {
+          const b = (pointY - f.y) / (v - f.v)
+          m = b < 0 ? { a: f.y - b * f.v, b } : null // higher values must sit higher
+          scale.set(axis, m)
+        }
+      } else if (m && Math.abs(m.a + m.b * v - pointY) > 1.5) {
+        m = null
+        scale.set(axis, null)
+      }
+      if (m) {
+        const col: ColumnLabel[] = []
+        for (let s = 0; s < plan.values.length; s++) {
+          if (!plan.planned[s]) continue
+          const k = `${s}:${p.dataIndex}`
+          const done = drawn.get(k)
+          if (done) { col.push({ key: k, pointTop: done.pointTop, height, fixedTop: done.top }); continue }
+          if (s < p.seriesIndex) continue // its turn has passed without a label: hidden, or no value
+          const vs = plan.values[s][p.dataIndex]
+          if (vs == null) continue
+          if (s === p.seriesIndex) { col.push({ key: k, pointTop: point.y, height }); continue }
+          const ms = scale.get(plan.axisOf[s])
+          if (ms) col.push({ key: k, pointTop: ms.a + ms.b * vs - point.height / 2, height })
+        }
+        const floor = m.a + m.b * plan.floorOf[axis] - 1
+        top = planColumn(col, { bottom: floor }).get(key)
+      }
+    }
+    if (top == null) top = clearLabelTop(placed, x, width, height, point.y, point.y + point.height)
+    drawn.set(key, { top, pointTop: point.y })
+    placed.push({ x, y: top, width, height, pointY })
+    return top === defaultTop ? {} : { dy: top - defaultTop }
+  }
+}
+
 // Attach markLine/markPoint/dataLabels to cartesian series.
 function decorateCartesian(option, config, theme, locale) {
   if (!Array.isArray(option.series) || !option.series.length) return
@@ -543,13 +773,21 @@ function decorateCartesian(option, config, theme, locale) {
     }
     if (fmt) labelObj.formatter = (p) => fmt(Array.isArray(p.value) ? p.value[1] : p.value)
   }
+  const spreading = labelObj && labelObj.show && isDeepObject(dl) && dl.avoidOverlap === true
+  const planned: boolean[] = []
   option.series.forEach((s, i) => {
     if (ml && i === 0) s.markLine = ml
     if (mp && i === 0) s.markPoint = mp
+    planned[i] = false
     if (labelObj && (s.type === 'bar' || s.type === 'line' || s.type === 'scatter')) {
       s.label = deepMerge(labelObj, s.label || {})
+      planned[i] = !!spreading && s.type !== 'bar' && s.label.position === 'top'
     }
   })
+  if (planned.some(Boolean)) {
+    const layout = avoidOverlapLabelLayout(labelPlanData(option, planned))
+    option.series.forEach((s, i) => { if (planned[i]) s.labelLayout = layout })
+  }
 }
 
 /** Parse '#rgb' / '#rrggbb' / 'rgb(...)' / 'rgba(...)' into 0-255 channels, or null. */
@@ -606,10 +844,74 @@ function tooltipConfig(config, theme, { trigger = 'axis', locale }: { trigger?: 
       base.valueFormatter = (v) => fmt(v)
       delete t.valueFormat
     }
-    return deepMerge(base, t)
+    // Only look-and-feel keys pass through from the spec — see safeTooltip.
+    return deepMerge(base, safeTooltip(t))
   }
   return base
 }
+
+// ---------------------------------------------------------------------------
+// Spec-supplied options and the page they render into
+// ---------------------------------------------------------------------------
+//
+// A widget's `config` is data that travels with a board (imports, API writes,
+// AI-generated specs). ECharts renders a tooltip as HTML in the viewer's page
+// and applies some of its fields as raw CSS, so a tooltip coming from the spec
+// may only carry look-and-feel values — never markup, CSS text or a formatter.
+
+const COLOR_RE = /^(#[0-9a-f]{3,8}|(rgb|hsl)a?\([\d\s.,%/a-z-]{1,60}\)|[a-z]{3,24}|transparent)$/i
+const FONT_FAMILY_RE = /^[\w\s,'"-]{1,120}$/
+const TOOLTIP_TRIGGERS = new Set(['item', 'axis', 'none'])
+const TOOLTIP_ORDERS = new Set(['seriesAsc', 'seriesDesc', 'valueAsc', 'valueDesc'])
+const POINTER_TYPES = new Set(['line', 'shadow', 'cross', 'none'])
+
+function safeColor(v: any): string | undefined {
+  return typeof v === 'string' && COLOR_RE.test(v.trim()) ? v.trim() : undefined
+}
+
+function finiteNumber(v: any): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+}
+
+/** The whitelisted subset of a spec-supplied tooltip object. */
+export function safeTooltip(t: any): Record<string, any> {
+  const out: Record<string, any> = {}
+  if (!isDeepObject(t)) return out
+  if (typeof t.show === 'boolean') out.show = t.show
+  if (typeof t.confine === 'boolean') out.confine = t.confine
+  if (TOOLTIP_TRIGGERS.has(t.trigger)) out.trigger = t.trigger
+  if (TOOLTIP_ORDERS.has(t.order)) out.order = t.order
+  for (const key of ['backgroundColor', 'borderColor']) {
+    const c = safeColor(t[key])
+    if (c) out[key] = c
+  }
+  for (const key of ['borderWidth', 'borderRadius', 'padding', 'showDelay', 'hideDelay']) {
+    const n = finiteNumber(t[key])
+    if (n !== undefined) out[key] = n
+  }
+  if (isDeepObject(t.textStyle)) {
+    const ts: Record<string, any> = {}
+    const c = safeColor(t.textStyle.color)
+    if (c) ts.color = c
+    const size = finiteNumber(t.textStyle.fontSize)
+    if (size !== undefined) ts.fontSize = size
+    const weight = t.textStyle.fontWeight
+    if (typeof weight === 'number' || ['normal', 'bold', 'bolder', 'lighter'].includes(weight)) ts.fontWeight = weight
+    if (typeof t.textStyle.fontFamily === 'string' && FONT_FAMILY_RE.test(t.textStyle.fontFamily)) {
+      ts.fontFamily = t.textStyle.fontFamily
+    }
+    if (Object.keys(ts).length) out.textStyle = ts
+  }
+  if (isDeepObject(t.axisPointer) && POINTER_TYPES.has(t.axisPointer.type)) {
+    out.axisPointer = { type: t.axisPointer.type }
+  }
+  return out
+}
+
+// Last step of building an option: remove anything a spec could have merged in
+// (through uninterpreted keys or the `echarts` block) that ECharts would render
+// as HTML or CSS in the page. Shared with the server-side renderer.
+export { scrubRenderedHtml }
 
 // ---------------------------------------------------------------------------
 // Encoding resolution — pick sensible default columns when not specified
@@ -671,16 +973,17 @@ function buildBar(table, e, config, theme, locale) {
     // a single categorical breakdown, e.g. "revenue by product"). Otherwise all
     // bars share palette[0]. Generic — any single-series bar/hbar can opt in.
     const radius = horizontal ? [0, 2, 2, 0] : [2, 2, 0, 0]
+    const palette = resolvePalette(config, theme)
     if (config.colorByPoint) {
       series = [{
         type: 'bar', name: humaniseColumn(e.y), barMaxWidth: config.barMaxWidth === undefined ? 40 : config.barMaxWidth ?? undefined,
-        data: vals.map((v, i) => ({ value: v, itemStyle: { color: theme.palette[i % theme.palette.length], borderRadius: radius } })),
+        data: vals.map((v, i) => ({ value: v, itemStyle: { color: palette[i % palette.length], borderRadius: radius } })),
       }]
     } else {
       series = [{
         type: 'bar', name: humaniseColumn(e.y), data: vals,
         barMaxWidth: config.barMaxWidth === undefined ? 40 : config.barMaxWidth ?? undefined,
-        itemStyle: { color: theme.palette[0], borderRadius: radius },
+        itemStyle: { color: palette[0], borderRadius: radius },
       }]
     }
   }
@@ -777,20 +1080,23 @@ function buildLine(table, e, config, theme, locale, { area = false } = {}) {
     }
     if (config.stack === 'percent' && area) applyPercentStack(series)
   } else {
+    const linePalette = resolvePalette(config, theme)
     series = [{
       type: 'line', name: humaniseColumn(e.y),
       data: xIsNumeric ? toNumbers(xRaw).map((x, i) => [x, yVals[i]]) : yVals,
       smooth, sampling, showSymbol: n <= 60,
-      itemStyle: { color: theme.palette[0] }, lineStyle: { color: theme.palette[0] },
-      areaStyle: area ? { color: theme.palette[0], opacity } : undefined,
+      itemStyle: { color: linePalette[0] }, lineStyle: { color: linePalette[0] },
+      areaStyle: area ? { color: linePalette[0], opacity } : undefined,
     }]
     if (hasY2) {
       const y2Vals = toNumbers(table.col(e.y2) || [])
+      // A one-colour palette would paint Y2 like Y: fall back to the theme's 2nd.
+      const y2Color = linePalette.length > 1 ? linePalette[1] : theme.palette[1]
       series.push({
         type: 'line', name: humaniseColumn(e.y2), yAxisIndex: 1,
         data: xIsNumeric ? toNumbers(xRaw).map((x, i) => [x, y2Vals[i]]) : y2Vals,
         smooth, showSymbol: n <= 60,
-        itemStyle: { color: theme.palette[1] }, lineStyle: { color: theme.palette[1] },
+        itemStyle: { color: y2Color }, lineStyle: { color: y2Color },
       })
     }
   }
@@ -938,7 +1244,7 @@ function buildScatter(table, e, config, theme, locale, { bubble = false } = {}) 
       type: 'scatter',
       data,
       symbolSize: sizeScale ? ((val) => sizeScale(val[2] ?? 1)) : (large ? 4 : 8),
-      itemStyle: { color: theme.palette[0], opacity: 0.8 },
+      itemStyle: { color: resolvePalette(config, theme)[0], opacity: 0.8 },
       large, largeThreshold: 2000, sampling,
     }]
   }
@@ -947,6 +1253,19 @@ function buildScatter(table, e, config, theme, locale, { bubble = false } = {}) 
     ...baseFrame(config, theme, locale, { trigger: 'item', dataZoom: n > 200 }),
     xAxis, yAxis, series,
   }
+}
+
+/**
+ * Donut ring radii from `config.donutHolePercent` (Apex `donut.size` scale:
+ * hole diameter as a % of the outer diameter). The outer radius is fixed at
+ * 72%; unset or non-numeric keeps the historical ['48%', '72%'].
+ * Mirrored in scripts/render/echarts-ssr.mjs — keep the two in sync.
+ */
+function donutRadius(config) {
+  const n = Number(config.donutHolePercent)
+  if (config.donutHolePercent == null || config.donutHolePercent === '' || !Number.isFinite(n)) return ['48%', '72%']
+  const pct = Math.min(95, Math.max(0, n))
+  return [`${+(72 * pct / 100).toFixed(2)}%`, '72%']
 }
 
 function buildPie(table, e, config, theme, locale, { donut = false } = {}) {
@@ -967,14 +1286,16 @@ function buildPie(table, e, config, theme, locale, { donut = false } = {}) {
     : legendConfig(isDeepObject(config.legend) ? config : { legend: { position: 'bottom' } }, theme)
 
   const frame = baseFrame(config, theme, locale, { trigger: 'item', noGrid: true })
+  // Shared by the series and the centre label so the label always sits on the ring's centre.
+  const center = ['50%', '46%']
   const option: Record<string, any> = {
     ...frame,
     legend: legendCfg,
     series: [{
       type: 'pie', name: e.y || e.value,
       data: names.map((name, i) => ({ name, value: vals[i] })),
-      radius: donut ? ['48%', '72%'] : ['0%', '68%'],
-      center: ['50%', '46%'],
+      radius: donut ? donutRadius(config) : ['0%', '68%'],
+      center,
       // `dataLabels.position: 'inside'` draws the label on the slice itself and
       // drops the leader line — outside labels need horizontal room the tile
       // often doesn't have, and get clipped. `dataLabels.formatter` overrides
@@ -1005,16 +1326,29 @@ function buildPie(table, e, config, theme, locale, { donut = false } = {}) {
       const clFmt = cl.format ? makeFormatter(cl.format, locale) : null
       text = clFmt ? clFmt(share) : `${share.toFixed(1)}%`
     }
-    option.graphic = [{
-      type: 'text', left: 'center', top: '42%', z: 10,
-      style: {
-        text, fontSize: cl.fontSize || 22, fontWeight: 600,
-        fill: cl.color || theme.fg, align: 'center',
-      },
-    }]
+    option.graphic = [centerLabelGraphic(center, {
+      text, fontSize: cl.fontSize || 22, fontWeight: 600,
+      fill: cl.color || theme.fg,
+    })]
   }
 
   return option
+}
+
+/**
+ * Centre-label graphic anchored on the ring's centre (`series[0].center`).
+ * A plain text graphic's `top` places its TOP EDGE, so the old `top: '42%'`
+ * sat a few px high, by an amount that varied with tile height. Instead a
+ * zero-size group (`bounding: 'raw'` = position by its own origin, not its
+ * children's box) is placed at the centre, and the text is centred on that
+ * origin. The hole is always concentric with the ring, so hole size never
+ * moves this point.
+ */
+function centerLabelGraphic(center, style) {
+  return {
+    type: 'group', left: center[0], top: center[1], bounding: 'raw', z: 10,
+    children: [{ type: 'text', z: 10, style: { ...style, align: 'center', verticalAlign: 'middle' } }],
+  }
 }
 
 /**
@@ -1406,8 +1740,7 @@ function buildMap(table, e, config, theme, locale) {
       show: config.legend !== false,
       min,
       max: max > min ? max : min + 1,
-      left: 8,
-      bottom: 8,
+      ...mapVisualMapLayout(config),
       calculable: true,
       inRange: { color: [lowColor, highColor] },
       textStyle: { color: theme.fgMuted ?? theme.fg },
@@ -1456,9 +1789,14 @@ function buildBoxplot(table, e, config, theme, locale) {
     xAxis, yAxis,
     series: [{
       type: 'boxplot', data: boxData,
-      itemStyle: { color: 'rgba(99,102,241,0.25)', borderColor: theme.palette[0] },
+      itemStyle: boxplotItemStyle(resolvePalette(config, theme)[0]),
     }],
   }
+}
+
+// Matches buildBoxplot in echarts-ssr.mjs: palette[0] border, 25% tint fill.
+function boxplotItemStyle(color) {
+  return { color: hexWithAlpha(color, 0.25, 'rgba(99,102,241,0.25)'), borderColor: color }
 }
 
 function fiveNumberSummary(arr) {
@@ -1471,58 +1809,274 @@ function fiveNumberSummary(arr) {
   return [s[0], q(0.25), q(0.5), q(0.75), s[s.length - 1]]
 }
 
-function buildGauge(table, e, config, theme, locale) {
+// Gauge arc colours from config.gaugeArc*. None set -> the stock look
+// (needle: 3 theme bands; ring: palette[0]). A solid gaugeArcColor paints the
+// progress arc. A gradient can't go on `progress`: ECharts fits a gradient to
+// the element's bounding box, so it runs left->right instead of along the
+// curve and a short fill squeezes the whole start->end range into a sliver.
+// Instead the arc track is split into GAUGE_ARC_SEGMENTS colour stops, each
+// sampled at its position on the SCALE (min..max), filled up to the value —
+// so 5.5 of 100 is start-colour only and the colour follows the arc.
+export const GAUGE_ARC_START = '#E24B4A'
+export const GAUGE_ARC_END = '#1D9E75'
+const GAUGE_TRACK = 'rgba(148,163,184,0.18)'
+const GAUGE_CLEAR = 'rgba(0,0,0,0)'
+const GAUGE_ARC_SEGMENTS = 96
+
+function parseRgbColor(c) {
+  if (typeof c !== 'string') return null
+  const s = c.trim()
+  let m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s)
+  if (m) {
+    const h = m[1].length === 3 ? [...m[1]].map((x) => x + x).join('') : m[1]
+    return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16))
+  }
+  m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i.exec(s)
+  return m ? [m[1], m[2], m[3]].map((x) => Math.max(0, Math.min(255, Number(x)))) : null
+}
+
+/**
+ * Straight start->end blend (per-channel sRGB, the same blend as the
+ * inspector's CSS `linear-gradient(to right, start, end)` preview) at t in
+ * [0,1]. Hex or rgb() inputs; anything unparseable falls back to the default
+ * start/end colour. Returns '#rrggbb'.
+ */
+export function lerpGaugeArcColor(start, end, t) {
+  const a = parseRgbColor(start) || parseRgbColor(GAUGE_ARC_START)
+  const b = parseRgbColor(end) || parseRgbColor(GAUGE_ARC_END)
+  const k = Math.max(0, Math.min(1, Number(t) || 0))
+  return '#' + a.map((x, i) => Math.round(x + (b[i] - x) * k).toString(16).padStart(2, '0')).join('')
+}
+
+// axisLine colour stops for a gradient fill up to `frac` of the scale.
+// `shift` (in segments) offsets the boundaries — the underlay uses 0.5 so its
+// segments straddle the main layer's anti-aliasing seams. `rest` fills
+// frac..1 (transparent on the main layer, the grey track on the underlay).
+function gaugeArcStops(grad, frac, shift, rest) {
+  const n = GAUGE_ARC_SEGMENTS
+  const out = []
+  let prev = 0
+  for (let i = 1; prev < frac; i++) {
+    const t = Math.min(frac, (i - shift) / n)
+    if (t <= prev) continue
+    out.push([t, lerpGaugeArcColor(grad.start, grad.end, (prev + t) / 2)])
+    prev = t
+  }
+  if (frac < 1) out.push([1, rest])
+  return out
+}
+
+// Second gauge series drawn under the main one. Always present (inert when
+// there's no gradient) so the series count never changes on a merge — ECharts
+// keeps a dropped series around when merging rather than removing it.
+// `round` follows Arc ends -> Round: on a gradient the underlay draws the grey
+// track past the value, so its max end must be capped like the main arc.
+function gaugeUnderlay(grad, { min, max, startAngle, endAngle, width, frac, round = false }) {
+  return {
+    type: 'gauge', silent: true, z: 1, min, max, startAngle, endAngle,
+    tooltip: { show: false },
+    axisLine: {
+      show: !!grad, roundCap: !!round,
+      lineStyle: { width, color: grad ? gaugeArcStops(grad, frac, 0.5, GAUGE_TRACK) : [[1, GAUGE_TRACK]] },
+    },
+    progress: { show: false }, pointer: { show: false }, anchor: { show: false },
+    axisTick: { show: false }, splitLine: { show: false }, axisLabel: { show: false },
+    title: { show: false }, detail: { show: false },
+    data: [],
+  }
+}
+
+function gaugeArc(config) {
+  const grad = config.gaugeArcGradient
+    ? { start: config.gaugeArcStart || GAUGE_ARC_START, end: config.gaugeArcEnd || GAUGE_ARC_END }
+    : null
+  return { grad, solid: grad ? null : (config.gaugeArcColor || null) }
+}
+
+/**
+ * Arc end shape from config.gaugeArcCaps. Explicit 'flat' | 'round' wins.
+ * Auto (unset/invalid): gradient -> 'flat'; solid ring -> 'round'; anything
+ * else -> null = the stock look (ring progress round, needle square), so
+ * existing solid-colour needles keep their square ends.
+ */
+export function resolveGaugeArcCaps(config, { grad, solid }) {
+  const c = config?.gaugeArcCaps
+  if (c === 'flat' || c === 'round') return c
+  if (grad) return 'flat'
+  if (solid && config?.gaugeStyle === 'ring') return 'round'
+  return null
+}
+
+// Gauge reuse of the Display panel's axis controls: "Axis text size" (written
+// to x/y/y2Axis.axisLabel.fontSize) and "Y axis ticks" (yAxis.splitNumber).
+// Only positive finite numbers count; anything else -> the builder default.
+function positiveOr(v, fallback) {
+  const n = Number(v)
+  return v != null && Number.isFinite(n) && n > 0 ? n : fallback
+}
+function gaugeTextSize(config, fallback) {
+  return positiveOr(config.yAxis?.axisLabel?.fontSize ?? config.xAxis?.axisLabel?.fontSize, fallback)
+}
+
+/**
+ * Tick-label formatter for the needle gauge's arc scale. ECharts places ticks
+ * at min + i * (max - min) / splitNumber, so 6 ticks on 0..100 land on
+ * 16.666…; left unformatted they print as raw floats.
+ *
+ * - No `format` (or 'date', meaningless on a scale): auto — the fewest
+ *   decimals (0..2) that show the tick step exactly; when none does (100/6),
+ *   by step size (step >= 1 -> 0, >= 0.1 -> 1, else 2).
+ * - 'percent': gauge values are usually already 0..100, so when the range
+ *   goes past 1 the number is shown as-is plus '%' (percent100-style); a 0..1
+ *   range keeps true percent (x100). Gauge-only — cartesian axes unchanged.
+ * - Anything else: makeFormatter(format, locale), as cartesian y axes use.
+ * Null / non-finite ticks -> ''.
+ */
+export function gaugeScaleLabelFormatter({ min = 0, max = 100, splitNumber = 10, format = undefined, locale = undefined } = {}) {
+  const lo = Number(min), hi = Number(max)
+  const step = Math.abs(hi - lo) / Math.max(Number(splitNumber) || 1, 1)
+  // Fewest decimals (0..2) that show the step exactly (0.25 -> 2, 2.5 -> 1);
+  // a step that never comes out exact (100/6) rounds by size instead.
+  const exactDp = [0, 1, 2].find((d) => {
+    const x = step * 10 ** d
+    return Math.abs(x - Math.round(x)) < 1e-9 * Math.max(1, x)
+  })
+  const autoDp = exactDp ?? (!(step < 1) ? 0 : step >= 0.1 ? 1 : 2)
+  const spec = typeof format === 'string' && format ? { kind: format } : (isDeepObject(format) ? format : null)
+  const kind = spec ? (spec.kind || 'number') : null
+  let fmt
+  if (!kind || kind === 'date') {
+    const nf = new Intl.NumberFormat(locale, { maximumFractionDigits: autoDp })
+    fmt = (n) => nf.format(n)
+  } else if (kind === 'percent' && (hi > 1 || hi - lo > 1)) {
+    const nf = new Intl.NumberFormat(spec.locale || locale, { maximumFractionDigits: spec.decimals ?? autoDp })
+    fmt = (n) => `${nf.format(n)}%`
+  } else {
+    fmt = makeFormatter(spec, locale)
+  }
+  return (v) => {
+    if (v == null || v === '') return ''
+    const n = Number(v)
+    return Number.isFinite(n) ? fmt(n) : ''
+  }
+}
+
+// The gauge's value: the last row of the value column (0 when missing).
+function gaugeLastValue(table, e) {
   const valRaw = table.col(e.y || e.value)
-  const value = valRaw && valRaw.length ? Number(valRaw[valRaw.length - 1]) : 0
+  return valRaw && valRaw.length ? Number(valRaw[valRaw.length - 1]) : 0
+}
+
+/**
+ * The value buildGauge would read from `table` (same adapter + encoding
+ * resolution), or null when there are no rows. Lets a live host tween the
+ * gradient gauge from the value it reads to the next one.
+ */
+export function gaugeTargetValue(table, encoding) {
+  const view = tableView(table)
+  if (!view || !view.numRows) return null
+  return gaugeLastValue(view, resolveEncoding(view, encoding))
+}
+
+// `displayValue` (runtime-only, never config) replaces the table value for
+// the needle, readout and gradient stops — a host tweening the gradient arc
+// passes the in-between value each frame. `tweening` turns off ECharts' own
+// value/update animation so it doesn't chase those per-frame updates; when
+// idle the fields are set back explicitly (undefined -> inherit) so a merge
+// doesn't keep them off.
+function buildGauge(table, e, config, theme, locale, { displayValue = undefined, tweening = false } = {}) {
+  const value = Number.isFinite(displayValue) ? Number(displayValue) : gaugeLastValue(table, e)
+  const animationDurationUpdate = tweening ? 0 : undefined
   const max = config.yAxis?.max ?? (config.max ?? 100)
   const min = config.yAxis?.min ?? (config.min ?? 0)
   const fmt = isDeepObject(config.dataLabels) && config.dataLabels.format
     ? makeFormatter(config.dataLabels.format, locale) : null
+  const { grad, solid } = gaugeArc(config)
+  const span = max - min
+  const frac = span > 0 && Number.isFinite(value) ? Math.max(0, Math.min(1, (value - min) / span)) : 0
+  // Arc ends — both set on every build so a needle<->ring merge or an
+  // Auto<->Flat/Round change can't keep a stale cap. The transparent gradient
+  // progress shares progressRound so its hover area matches the drawn arc.
+  const caps = resolveGaugeArcCaps(config, { grad, solid })
+  const progressRound = caps ? caps === 'round' : config.gaugeStyle === 'ring'
+  // Round also caps the track (bands / solid track / gradient stops) so the
+  // rim reads rounded at min and max. ECharts caps every axisLine colour
+  // segment, so band joins get rounded too.
+  const axisRound = caps === 'round'
 
   // 'ring' — a minimal radial progress ring (Apex radialBar look): full-circle
   // track, round-capped progress in the palette color, centered % readout, no
   // pointer/ticks/bands. The default remains the classic banded needle gauge.
+  //
+  // Each variant sets EVERY field the other one overrides (angles, pointer,
+  // ticks/labels/title visibility, progress cap/colour, detail placement):
+  // EChart merges same-key options, so a field one variant leaves to ECharts'
+  // default would keep the other variant's value. The widget's replaceKey
+  // also splits gauge:needle / gauge:ring — this is the second layer.
   if (config.gaugeStyle === 'ring') {
-    const ringColor = (config.palette && config.palette[0]) || theme.palette[0]
+    const ringColor = solid || resolvePalette(config, theme)[0]
     return {
-      ...baseFrame(config, theme, locale, { noGrid: true }),
+      ...baseFrame(config, theme, locale, { trigger: 'item', noGrid: true }),
       series: [{
-        type: 'gauge', min, max,
+        type: 'gauge', min, max, animationDurationUpdate,
+        // No visible ticks on the ring; set only so a merge can't keep the
+        // needle's tick count (see chartReplaceKey for the primary guard).
+        splitNumber: 10,
         startAngle: 90, endAngle: -270,
-        progress: { show: true, width: 12, roundCap: true, itemStyle: { color: ringColor } },
-        axisLine: { lineStyle: { width: 12, color: [[1, 'rgba(148,163,184,0.18)']] } },
+        // Gradient: the coloured fill is the segmented axisLine; progress
+        // stays, transparent, as the item-tooltip hover target.
+        progress: { show: true, width: 12, roundCap: progressRound, itemStyle: { color: grad ? GAUGE_CLEAR : ringColor } },
+        axisLine: { show: true, roundCap: axisRound, lineStyle: { width: 12, color: grad ? gaugeArcStops(grad, frac, 0, GAUGE_CLEAR) : [[1, GAUGE_TRACK]] } },
         pointer: { show: false },
         axisTick: { show: false },
         splitLine: { show: false },
         axisLabel: { show: false },
         detail: {
-          valueAnimation: true, color: theme.fg, fontSize: 20, fontWeight: 700,
+          valueAnimation: !tweening, color: theme.fg, fontSize: gaugeTextSize(config, 20), fontWeight: 700,
           offsetCenter: [0, 0],
           formatter: fmt ? (v) => fmt(v) : (v) => `${Number(v).toFixed(2)}%`,
         },
         title: { show: false },
         data: [{ value: Math.max(min, Math.min(max, value)), name: e.y || e.value || '' }],
-      }],
+      }, gaugeUnderlay(grad, { min, max, startAngle: 90, endAngle: -270, width: 12, frac, round: axisRound })],
     }
   }
 
+  const splitNumber = positiveOr(config.yAxis?.splitNumber, 10)
+  // Needle: the values below that match ECharts' gauge defaults (225/-45,
+  // pointer/ticks/labels/title shown, detail at [0,'40%'], '{value}') are
+  // spelled out so a merge from 'ring' can't leave them hidden.
   return {
-    ...baseFrame(config, theme, locale, { noGrid: true }),
+    ...baseFrame(config, theme, locale, { trigger: 'item', noGrid: true }),
     series: [{
-      type: 'gauge', min, max,
-      progress: { show: true, width: 14 },
-      axisLine: { lineStyle: { width: 14, color: [[0.5, theme.palette[3] || '#ef4444'], [0.8, theme.palette[1] || '#f59e0b'], [1, theme.palette[2] || '#10b981']] } },
-      pointer: { itemStyle: { color: theme.fg } },
-      axisLabel: { color: theme.fgMuted, fontSize: 9, distance: 18 },
-      axisTick: { lineStyle: { color: theme.fgMuted } },
-      splitLine: { lineStyle: { color: theme.fgMuted } },
+      type: 'gauge', min, max, animationDurationUpdate,
+      // Always set (ECharts' default is 10) so clearing "Y axis ticks" undoes it.
+      splitNumber,
+      startAngle: 225, endAngle: -45,
+      progress: {
+        show: true, width: 14, roundCap: progressRound,
+        itemStyle: { color: grad ? GAUGE_CLEAR : (solid || resolvePalette(config, theme)[0]) },
+      },
+      axisLine: { show: true, roundCap: axisRound, lineStyle: { width: 14, color: grad
+        ? gaugeArcStops(grad, frac, 0, GAUGE_CLEAR)
+        : solid
+          ? [[1, GAUGE_TRACK]]
+          : [[0.5, theme.palette[3] || '#ef4444'], [0.8, theme.palette[1] || '#f59e0b'], [1, theme.palette[2] || '#10b981']] } },
+      pointer: { show: true, itemStyle: { color: theme.fg } },
+      axisLabel: {
+        show: true, color: theme.fgMuted, fontSize: gaugeTextSize(config, 9), distance: 18,
+        formatter: gaugeScaleLabelFormatter({ min, max, splitNumber, format: config.yAxis?.format, locale }),
+      },
+      axisTick: { show: true, lineStyle: { color: theme.fgMuted } },
+      splitLine: { show: true, lineStyle: { color: theme.fgMuted } },
       detail: {
-        valueAnimation: true, color: theme.fg, fontSize: 24,
-        formatter: fmt ? (v) => fmt(v) : undefined,
+        valueAnimation: !tweening, color: theme.fg, fontSize: 24, fontWeight: 'bold',
+        offsetCenter: [0, '40%'],
+        formatter: fmt ? (v) => fmt(v) : '{value}',
       },
       data: [{ value, name: e.y || e.value || '' }],
-      title: { color: theme.fgMuted, fontSize: 12 },
-    }],
+      title: { show: true, color: theme.fgMuted, fontSize: 12 },
+    }, gaugeUnderlay(grad, { min, max, startAngle: 225, endAngle: -45, width: 14, frac, round: axisRound })],
   }
 }
 
@@ -1575,7 +2129,7 @@ function buildFan(table, e, config, theme, locale) {
     yAxis.nameGap = estimateValueAxisNameGap([...mid, ...(lower || []), ...(upper || [])], yAxis)
   }
 
-  const accent = theme.palette[0]
+  const accent = resolvePalette(config, theme)[0]
   const series = []
   if (lower && upper) {
     // Band drawn as a transparent baseline (lower) + stacked area (upper-lower).
@@ -1663,7 +2217,7 @@ function emptyOption(theme) {
 // Keys we interpret ourselves — everything else in config is treated as a raw
 // ECharts passthrough that deep-merges (and wins) over our computed option.
 const INTERPRETED_KEYS = new Set([
-  'title', 'subtitle', 'legend', 'tooltip', 'palette', 'heatColors', 'heatColorBy', 'heatGap', 'heatGapColor', 'yInverse', 'xLabelRotate', 'stack', 'orientation',
+  'title', 'subtitle', 'legend', 'tooltip', 'palette', 'palettePreset', 'heatColors', 'heatColorBy', 'heatGap', 'heatGapColor', 'yInverse', 'xLabelRotate', 'stack', 'orientation',
   // map-only: the geometry name and the choropleth end-stops. Without these
   // here they fall through to the raw-ECharts passthrough and land as unknown
   // top-level option keys.
@@ -1671,6 +2225,12 @@ const INTERPRETED_KEYS = new Set([
   'smooth', 'areaOpacity', 'dataLabels', 'animation', 'grid', 'xAxis', 'yAxis',
   'y2Axis', 'referenceLines', 'annotations', 'locale', 'echarts', 'max', 'min',
   'centerLabel',
+  // donut: hole size (read by buildPie via donutRadius, not a raw ECharts key).
+  'donutHolePercent',
+  // gauge: needle vs ring (read by buildGauge, not a raw ECharts key).
+  'gaugeStyle',
+  // gauge arc colours — read by buildGauge, not raw ECharts keys.
+  'gaugeArcGradient', 'gaugeArcStart', 'gaugeArcEnd', 'gaugeArcColor', 'gaugeArcCaps',
 ])
 
 function stripInterpretedKeys(config) {
@@ -1690,18 +2250,23 @@ function stripInterpretedKeys(config) {
  * @param {object} [args.encoding]— column-name mapping (x, y, color, ...)
  * @param {object} [args.config]  — declarative customization (deep-merged last)
  * @param {object} [args.theme]   — resolved theme tokens
+ * @param {number} [args.gaugeDisplayValue] — gauge only, runtime-only: value to
+ *                                  draw instead of the table's (gradient tween)
+ * @param {boolean} [args.gaugeTweening]    — gauge only: a tween frame (ECharts'
+ *                                  own value animation off)
  * @returns {object} ECharts option
  */
-export function buildChartOption({ type, table, encoding, config, theme }: { type?: string; table?: any; encoding?: any; config?: any; theme?: any } = {}) {
+export function buildChartOption({ type, table, encoding, config, theme, gaugeDisplayValue, gaugeTweening }: { type?: string; table?: any; encoding?: any; config?: any; theme?: any; gaugeDisplayValue?: number; gaugeTweening?: boolean } = {}) {
   const view = tableView(table)
   const th = resolveTheme(theme)
-  const cfg = config || {}
+  const t = (type || 'scatter').toLowerCase()
+  // Excluded types build from a copy without palettePreset (chart-palettes.mjs).
+  const cfg = presetConfigFor(t, config || {})
   const locale = cfg.locale
 
   if (!view || !view.numRows) return emptyOption(th)
 
   const e = resolveEncoding(view, encoding)
-  const t = (type || 'scatter').toLowerCase()
 
   let option
   switch (t) {
@@ -1722,7 +2287,7 @@ export function buildChartOption({ type, table, encoding, config, theme }: { typ
     case 'treemap': option = buildTreemap(view, e, cfg, th, locale); break
     case 'map': option = buildMap(view, e, cfg, th, locale); break
     case 'boxplot': option = buildBoxplot(view, e, cfg, th, locale); break
-    case 'gauge': option = buildGauge(view, e, cfg, th, locale); break
+    case 'gauge': option = buildGauge(view, e, cfg, th, locale, { displayValue: gaugeDisplayValue, tweening: !!gaugeTweening }); break
     case 'candlestick': option = buildCandlestick(view, e, cfg, th, locale); break
     case 'fan': option = buildFan(view, e, cfg, th, locale); break
     case 'combo': option = buildCombo(view, e, cfg, th, locale); break
@@ -1739,5 +2304,5 @@ export function buildChartOption({ type, table, encoding, config, theme }: { typ
   if (Object.keys(passthrough).length) option = deepMerge(option, passthrough)
   if (isDeepObject(cfg.echarts)) option = deepMerge(option, cfg.echarts)
 
-  return option
+  return scrubRenderedHtml(option)
 }

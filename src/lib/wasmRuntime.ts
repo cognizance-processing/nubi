@@ -43,8 +43,10 @@
 
 import { fetchRetryingRateLimit } from './rateLimitRetry.js'
 import * as arrow from 'apache-arrow'
-import { getAccessToken, tenantHeaders } from './api.js'
+import { getAccessToken, tenantHeaders, withSessionRetry } from './api.js'
 import { descaleDecimalTable } from './arrowDecimal.js'
+import { approxTableBytes, buildCacheKey, cacheIdentity, cachedRun } from './queryResultCache.js'
+import { ENGINE_STALL_MS, createShareQueue, startEngine } from './engineStart.js'
 
 // DuckDB-WASM is ONLY needed for the local/demo query paths (initDuckDB below),
 // never for live server-backed boards — yet a static import made every
@@ -174,21 +176,21 @@ export function initDuckDB() {
   if (_db) return Promise.resolve(_db)
   if (_initPromise) return _initPromise
 
-  _initPromise = (async () => {
-    const { duckdb, bundles } = await loadDuckDBModule()
-    const bundle = await duckdb.selectBundle(bundles)
-
-    // Same-origin worker URL → classic Worker (the browser blocks constructing a
-    // Worker from a cross-origin URL, which is why the CDN bundle failed).
-    const worker = new Worker(bundle.mainWorker)
-    const logger = new duckdb.VoidLogger()
-    const db = new duckdb.AsyncDuckDB(logger, worker)
-
-    await db.instantiate(bundle.mainModule, bundle.pthreadWorker)
-
-    _db = db
-    return _db
-  })()
+  _initPromise = startEngine({
+    load: loadDuckDBModule,
+    createWorker: (url) => new Worker(url),
+    stallMs: ENGINE_STALL_MS,
+  }).then(
+    (db) => {
+      _db = db
+      return db
+    },
+    (err) => {
+      // Forget the failed attempt so the next call starts a fresh one.
+      _initPromise = null
+      throw err
+    },
+  )
 
   return _initPromise
 }
@@ -312,6 +314,97 @@ export async function runArrowQuery(sql: string, onBatch?: (rowsSoFar: number) =
 // runArrowQueryById — POST /api/v1/query with {query_id}
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// In-flight query tracking — lets a whole-board export wait until every widget
+// that was just asked to load has its data.
+// ---------------------------------------------------------------------------
+
+let _inflightQueries = 0
+const _idleWaiters: Array<() => void> = []
+
+function _queryStarted() { _inflightQueries += 1 }
+function _queryFinished() {
+  _inflightQueries = Math.max(0, _inflightQueries - 1)
+  if (_inflightQueries === 0) {
+    while (_idleWaiters.length) _idleWaiters.shift()?.()
+  }
+}
+
+/** Number of runArrowQueryById calls currently waiting on the server. */
+export function inflightQueryCount(): number {
+  return _inflightQueries
+}
+
+/**
+ * Resolve once no runArrowQueryById call is in flight, or after timeoutMs.
+ * Resolves true when idle was reached, false on timeout.
+ */
+export function waitForQueriesIdle(timeoutMs = 60000): Promise<boolean> {
+  if (_inflightQueries === 0) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    let done = false
+    const timer = setTimeout(() => { if (!done) { done = true; resolve(false) } }, timeoutMs)
+    _idleWaiters.push(() => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve(true)
+    })
+  })
+}
+
+type RunByIdOpts = {
+  namedParams?: Record<string, unknown>
+  filters?: Array<{ column: string; value: unknown }>
+  onBatch?: (rowsSoFar: number) => void
+  isDemo?: boolean
+  datastoreId?: string
+  limit?: number
+  /**
+   * Remember a successful result in this browser for a few minutes (see
+   * lib/queryResultCache). Board widgets opt in; the query editor does not.
+   */
+  cache?: boolean
+  /** Part of the memory key: bump it (board refresh) to force fresh data. */
+  cacheEpoch?: number
+}
+
+/**
+ * Run a registered query by id (see _runArrowQueryByIdUncached for the full
+ * contract). With `{ cache: true }` a successful result is remembered for a
+ * few minutes and identical in-flight requests share one server call.
+ */
+export async function runArrowQueryById(
+  queryId: string,
+  opts?: RunByIdOpts | ((rowsSoFar: number) => void),
+): ReturnType<typeof _runArrowQueryByIdUncached> {
+  const tracked = async () => {
+    _queryStarted()
+    try {
+      return await _runArrowQueryByIdUncached(queryId, opts)
+    } finally {
+      _queryFinished()
+    }
+  }
+  if (!opts || typeof opts !== 'object' || opts.cache !== true) return tracked()
+  const identity = cacheIdentity(getAccessToken())
+  if (!identity) return tracked()
+  const key = buildCacheKey({
+    identity,
+    tenant: tenantHeaders(),
+    queryId,
+    namedParams: opts.namedParams && Object.keys(opts.namedParams).length > 0 ? opts.namedParams : null,
+    filters: Array.isArray(opts.filters) && opts.filters.length > 0 ? opts.filters : null,
+    datastoreId: opts.datastoreId ?? null,
+    limit: opts.limit ?? null,
+    epoch: opts.cacheEpoch ?? 0,
+  })
+  return cachedRun(key, tracked, {
+    isFailure: (r) => !r || !!r.error || r.cacheStatus === 'ERROR' || !r.table,
+    sizeOf: (r) => approxTableBytes(r?.table),
+  })
+}
+
 /**
  * POST /api/v1/query with {query_id} (a registered server-side query id).
  *
@@ -337,16 +430,9 @@ export async function runArrowQuery(sql: string, onBatch?: (rowsSoFar: number) =
  *
  * @param queryId  — Registered query id (e.g. "demo_all").
  */
-export async function runArrowQueryById(
+async function _runArrowQueryByIdUncached(
   queryId: string,
-  opts?: {
-    namedParams?: Record<string, unknown>
-    filters?: Array<{ column: string; value: unknown }>
-    onBatch?: (rowsSoFar: number) => void
-    isDemo?: boolean
-    datastoreId?: string
-    limit?: number
-  } | ((rowsSoFar: number) => void),
+  opts?: RunByIdOpts | ((rowsSoFar: number) => void),
 ): Promise<{
   table: any
   cacheStatus: string
@@ -414,17 +500,21 @@ export async function runArrowQueryById(
 
   const url = `${BACKEND_URL}/api/v1/query`
 
-  const headers = {
-    'Content-Type': 'application/json',
-    'Accept': 'application/vnd.apache.arrow.stream',
+  // Built per attempt, so a retry after a session refresh carries the renewed
+  // token instead of the expired one this call started with.
+  const buildHeaders = () => {
+    const headers = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/vnd.apache.arrow.stream',
+    }
+    const token = getAccessToken()
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`
+    }
+    // Scope to the workspace on screen, not the user's default org.
+    Object.assign(headers, tenantHeaders())
+    return headers
   }
-
-  const token = getAccessToken()
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  }
-  // Scope to the workspace on screen, not the user's default org.
-  Object.assign(headers, tenantHeaders())
 
   const t0 = performance.now()
 
@@ -439,12 +529,12 @@ export async function runArrowQueryById(
 
   let response
   try {
-    response = await fetchRetryingRateLimit(() => fetch(url, {
+    response = await withSessionRetry(() => fetchRetryingRateLimit(() => fetch(url, {
       method: 'POST',
-      headers,
+      headers: buildHeaders(),
       credentials: 'include',
       body: JSON.stringify(reqBody),
-    }))
+    })))
   } catch (cause) {
     console.warn('[wasmRuntime] runArrowQueryById network error:', cause.message)
     return queryFailure(
@@ -674,6 +764,26 @@ export async function fetchPreaggSuggestions() {
  * @param {arrow.Table} table
  * @returns {Promise<void>}
  */
+// Results being handed to the engine in the background. Local queries wait for
+// these, so a cell that reads an earlier cell's result still finds it.
+const _shares = createShareQueue((name, table) => registerArrowTable(name, table))
+
+/**
+ * Hand a result to the in-browser engine under each of *names* WITHOUT making
+ * the caller wait: a result is already on screen by the time this runs, and
+ * starting the engine can take minutes on a slow connection.  The first name is
+ * the one other cells rely on — if it cannot be registered, *onError* is called
+ * with the reason; the remaining names are best-effort aliases.
+ *
+ * @param {string[]} names
+ * @param {arrow.Table} table
+ * @param {(err: Error) => void} [onError]
+ * @returns {Promise<void>} settles when the hand-off is done; never rejects
+ */
+export function shareArrowTable(names, table, onError = undefined) {
+  return _shares.share(names, table, onError)
+}
+
 export async function registerArrowTable(name, table) {
   const db = await initDuckDB()
   const conn = await db.connect()
@@ -696,6 +806,7 @@ export async function registerArrowTable(name, table) {
  * @returns {Promise<arrow.Table>}
  */
 export async function queryLocal(sql) {
+  await _shares.settled()
   const db = await initDuckDB()
   const conn = await db.connect()
   try {

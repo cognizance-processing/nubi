@@ -234,10 +234,35 @@ class TestBillingCycle:
         org = "11111111-1111-1111-1111-111111111111"
         # Fund only $5 = R92.10 against a R400 (agent-run) overage → partial credit.
         await stores["wallet"].set_balance(org, 500)
-        res = await _run(BillingTier.PRO, UsageSnapshot(agent_runs=250))
+        sender = NullSender()
+        res = await _run(BillingTier.PRO, UsageSnapshot(agent_runs=250), sender=sender)
         assert Decimal("0.00") < res.wallet_applied_zar < Decimal("400.00")
         wallet_line = next(li for li in res.invoice.line_items if li.kind == "wallet")
         assert wallet_line.amount_zar == -res.wallet_applied_zar
+
+        # The email (plain + HTML) reflects the real invoice: VAT, wallet credit
+        # and the wallet-netted total, matching the stored invoice.
+        from app.ee.billing.invoice_email import _invoice_email_body
+
+        inv = res.invoice
+        sent = sender.sent[0]
+
+        def rands(amount: Decimal) -> str:
+            return f"R{amount:,.2f}".replace(",", " ")
+
+        assert inv.total_zar == inv.subtotal_zar + inv.vat_amount_zar - res.wallet_applied_zar
+        assert (sent["subject"], sent["body"]) == _invoice_email_body(inv)
+        assert f"Total          : {rands(inv.total_zar)}" in sent["body"]
+        assert f"Wallet credit  : -{rands(res.wallet_applied_zar)}" in sent["body"]
+        html = sent["html"]
+        for label, value in (
+            ("Subtotal", rands(inv.subtotal_zar)),
+            ("VAT @ 15%", rands(inv.vat_amount_zar)),
+            ("Wallet credit", f"-{rands(res.wallet_applied_zar)}"),
+            ("Total", rands(inv.total_zar)),
+        ):
+            assert f">{label}</td>" in html
+            assert f">{value}</td>" in html
 
     async def test_invoice_pdf_is_valid(self, stores):
         res = await _run(BillingTier.PRO, UsageSnapshot(agent_runs=250), use_wallet=False)
@@ -253,6 +278,13 @@ class TestBillingCycle:
         assert sent["to"] == "ops@acme.io"
         assert sent["attachment_name"].endswith(".pdf")
         assert sent["attachment_data"].startswith(b"%PDF")
+        # Multipart: plain body plus branded HTML with the inline logo.
+        from app.ee.billing.invoice_email import _invoice_email_body
+        from app.email.templates import LOGO_CID, inline_images
+
+        assert (sent["subject"], sent["body"]) == _invoice_email_body(res.invoice)
+        assert f'src="cid:{LOGO_CID}"' in sent["html"]
+        assert sent["inline_images"] == inline_images()
         assert res.email["sent"] is True
 
     async def test_invoice_persisted_and_listable(self, stores):

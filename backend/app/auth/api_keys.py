@@ -68,8 +68,17 @@ def generate_api_key() -> str:
 class ApiKeyStore:
     """Interface for API-key persistence (structural duck-typing, no ABC)."""
 
-    async def create(self, user_id: str, org_id: str, name: str) -> tuple[str, dict[str, Any]]:
-        """Mint a new key. Return ``(raw_key, row)``; *raw_key* is shown once."""
+    async def create(
+        self, user_id: str, org_id: str, name: str, conn: Any = None
+    ) -> tuple[str, dict[str, Any]]:
+        """Mint a new key. Return ``(raw_key, row)``; *raw_key* is shown once.
+
+        With *conn*, the row is written on that connection (inside the
+        caller's transaction, see ``app.auth.credential_mint``)."""
+        raise NotImplementedError
+
+    async def is_live(self, raw_key: str, conn: Any) -> bool:
+        """True if *raw_key* exists and is not revoked, read on *conn*."""
         raise NotImplementedError
 
     async def resolve(self, raw_key: str) -> dict[str, Any] | None:
@@ -82,6 +91,12 @@ class ApiKeyStore:
 
     async def revoke(self, key_id: str, user_id: str, org_id: str) -> bool:
         """Revoke a key owned by *user_id* in *org_id*. Return True if revoked."""
+        raise NotImplementedError
+
+    async def revoke_all_for_user(self, user_id: str, org_id: str | None = None) -> int:
+        """Revoke every live key *user_id* holds in *org_id* (they left the
+        org), or in every org when *org_id* is ``None`` (the account changed
+        hands). Return how many were revoked."""
         raise NotImplementedError
 
 
@@ -112,14 +127,17 @@ def _public_row(row: dict[str, Any]) -> dict[str, Any]:
 class PgApiKeyStore(ApiKeyStore):
     """asyncpg-backed API-key store using the ``api_keys`` table."""
 
-    async def create(self, user_id: str, org_id: str, name: str) -> tuple[str, dict[str, Any]]:
+    async def create(
+        self, user_id: str, org_id: str, name: str, conn: Any = None
+    ) -> tuple[str, dict[str, Any]]:
         from app.db import fetchrow  # local import to avoid circular load
 
         raw = generate_api_key()
         token_hash = hash_api_key(raw)
         key_id = str(uuid.uuid4())
         last_four = raw[-4:]
-        row = await fetchrow(
+        run = conn.fetchrow if conn is not None else fetchrow
+        row = await run(
             """
             INSERT INTO api_keys (id, user_id, org_id, token_hash, name, last_four)
             VALUES ($1, $2, $3, $4, $5, $6)
@@ -135,16 +153,26 @@ class PgApiKeyStore(ApiKeyStore):
         )
         return raw, dict(row) if row is not None else {"id": key_id, "name": name}
 
+    async def is_live(self, raw_key: str, conn: Any) -> bool:
+        row = await conn.fetchrow(
+            "SELECT id FROM api_keys WHERE token_hash = $1 AND revoked_at IS NULL",
+            hash_api_key(raw_key),
+        )
+        return row is not None
+
     async def resolve(self, raw_key: str) -> dict[str, Any] | None:
         from app.db import execute, fetchrow  # local import
 
         token_hash = hash_api_key(raw_key)
         row = await fetchrow(
             """
-            SELECT id, user_id, org_id, name, last_four, revoked_at,
-                   last_used_at, created_at
-            FROM api_keys
-            WHERE token_hash = $1 AND revoked_at IS NULL
+            SELECT k.id, k.user_id, k.org_id, k.name, k.last_four, k.revoked_at,
+                   k.last_used_at, k.created_at
+            FROM api_keys k
+            -- A key is only as good as its holder's CURRENT membership of the
+            -- org it was minted for.
+            JOIN org_members m ON m.user_id = k.user_id AND m.org_id = k.org_id
+            WHERE k.token_hash = $1 AND k.revoked_at IS NULL
             """,
             token_hash,
         )
@@ -195,6 +223,30 @@ class PgApiKeyStore(ApiKeyStore):
         except (IndexError, ValueError, AttributeError):
             return False
 
+    async def revoke_all_for_user(self, user_id: str, org_id: str | None = None) -> int:
+        from app.db import execute  # local import
+
+        if org_id is None:
+            status = await execute(
+                "UPDATE api_keys SET revoked_at = now() "
+                "WHERE user_id = $1::uuid AND revoked_at IS NULL",
+                user_id,
+            )
+        else:
+            status = await execute(
+                """
+                UPDATE api_keys
+                SET revoked_at = now()
+                WHERE user_id = $1::uuid AND org_id = $2::uuid AND revoked_at IS NULL
+                """,
+                user_id,
+                org_id,
+            )
+        try:
+            return int(status.split()[-1])
+        except (IndexError, ValueError, AttributeError):
+            return 0
+
 
 # ---------------------------------------------------------------------------
 # In-memory implementation (tests)
@@ -211,7 +263,9 @@ class InMemoryApiKeyStore(ApiKeyStore):
     def reset(self) -> None:
         self._store.clear()
 
-    async def create(self, user_id: str, org_id: str, name: str) -> tuple[str, dict[str, Any]]:
+    async def create(
+        self, user_id: str, org_id: str, name: str, conn: Any = None
+    ) -> tuple[str, dict[str, Any]]:
         raw = generate_api_key()
         key_id = str(uuid.uuid4())
         now = datetime.now(tz=timezone.utc)
@@ -228,6 +282,13 @@ class InMemoryApiKeyStore(ApiKeyStore):
         }
         self._store[key_id] = row
         return raw, dict(row)
+
+    async def is_live(self, raw_key: str, conn: Any) -> bool:
+        token_hash = hash_api_key(raw_key)
+        return any(
+            r["token_hash"] == token_hash and r["revoked_at"] is None
+            for r in self._store.values()
+        )
 
     async def resolve(self, raw_key: str) -> dict[str, Any] | None:
         token_hash = hash_api_key(raw_key)
@@ -256,6 +317,18 @@ class InMemoryApiKeyStore(ApiKeyStore):
             return False
         row["revoked_at"] = datetime.now(tz=timezone.utc)
         return True
+
+    async def revoke_all_for_user(self, user_id: str, org_id: str | None = None) -> int:
+        count = 0
+        for row in self._store.values():
+            if (
+                str(row["user_id"]) == str(user_id)
+                and (org_id is None or str(row["org_id"]) == str(org_id))
+                and row["revoked_at"] is None
+            ):
+                row["revoked_at"] = datetime.now(tz=timezone.utc)
+                count += 1
+        return count
 
 
 # ---------------------------------------------------------------------------

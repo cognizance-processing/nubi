@@ -157,6 +157,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import ipaddress
 import os
 import threading
 import time
@@ -308,8 +309,9 @@ class _Bucket:
         retry_after : int
             0 when allowed; seconds until ~1 token refills when denied.
         """
-        # Refill elapsed tokens (never exceed capacity).
-        elapsed = now - self.last_ts
+        # Refill elapsed tokens (never exceed capacity). Clamp like the Lua
+        # script: *now* can be read just before the bucket was created.
+        elapsed = max(0.0, now - self.last_ts)
         self.last_ts = now
         self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
 
@@ -348,7 +350,15 @@ def _maybe_cleanup(now: float) -> None:
         logger.debug("ratelimit: evicted %d idle buckets", len(stale))
 
 
-def _get_or_create_bucket(key: tuple[str, str], rpm: int) -> _Bucket:
+def _get_or_create_bucket(
+    key: tuple[str, str],
+    rpm: int,
+    *,
+    capacity: float | None = None,
+    refill_rate: float | None = None,
+) -> _Bucket:
+    """*capacity* / *refill_rate*, when given, replace the rpm-derived sizes
+    (for buckets that are not per-minute, e.g. hourly email caps)."""
     b = _buckets.get(key)
     if b is not None:
         return b
@@ -358,9 +368,9 @@ def _get_or_create_bucket(key: tuple[str, str], rpm: int) -> _Bucket:
         if b is None:
             b = _Bucket(
                 # burst ceiling: burst_factor × rpm tokens (e.g. 1.5 × 120 = 180)
-                capacity=max(1.0, _cfg.burst_factor * rpm),
+                capacity=capacity if capacity is not None else max(1.0, _cfg.burst_factor * rpm),
                 # steady-state: rpm tokens per minute → rpm/60 per second
-                refill_rate=rpm / 60.0,
+                refill_rate=refill_rate if refill_rate is not None else rpm / 60.0,
             )
             _buckets[key] = b
     return b
@@ -428,7 +438,14 @@ return {allowed, retry_after}
 
 
 def _redis_consume(
-    client, key: tuple[str, str], rpm: int, now: float
+    client,
+    key: tuple[str, str],
+    rpm: int,
+    now: float,
+    *,
+    capacity: float | None = None,
+    refill_rate: float | None = None,
+    ttl: int | None = None,
 ) -> tuple[bool, int]:
     """Consume one token from the GLOBAL (Redis) bucket for *key*.
 
@@ -436,13 +453,19 @@ def _redis_consume(
     read-refill-decrement is executed atomically by ``_LUA_TOKEN_BUCKET``, so
     the cap is enforced across every process and machine sharing the store.
 
+    *capacity* / *refill_rate* / *ttl*, when given, replace the rpm-derived
+    values. A slow bucket needs a *ttl* of at least its full refill time, or a
+    partly used bucket would expire early and come back full.
+
     Raises whatever the redis client raises on a connection/eval error — the
     caller (``dispatch``) catches it and degrades to the in-process bucket.
     """
     identity, route_class = key
     redis_key = f"{_REDIS_KEY_PREFIX}{identity}:{route_class}"
-    capacity = max(1.0, _cfg.burst_factor * rpm)
-    refill_rate = rpm / 60.0
+    if capacity is None:
+        capacity = max(1.0, _cfg.burst_factor * rpm)
+    if refill_rate is None:
+        refill_rate = rpm / 60.0
     result = client.eval(
         _LUA_TOKEN_BUCKET,
         1,
@@ -450,7 +473,7 @@ def _redis_consume(
         capacity,
         refill_rate,
         now,
-        _REDIS_TTL_S,
+        ttl if ttl is not None else _REDIS_TTL_S,
     )
     # redis returns a list of (possibly bytes/str) integers.
     allowed = int(result[0]) == 1
@@ -588,6 +611,131 @@ _EMBED_EXEMPT_PREFIXES = (
 )
 
 
+def _is_trusted_proxy(peer: str) -> bool:
+    """True when *peer* is the proxy in front of this app.
+
+    ``NUBI_TRUSTED_PROXY_CIDRS`` (comma-separated CIDRs) names it explicitly.
+    On Fly (``FLY_APP_NAME`` set) the app is only reachable through the Fly
+    proxy, which connects from a private address — so a private or loopback
+    peer is the proxy and a public one never is.
+    """
+    try:
+        ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    cidrs = [c.strip() for c in os.environ.get("NUBI_TRUSTED_PROXY_CIDRS", "").split(",") if c.strip()]
+    if cidrs:
+        for cidr in cidrs:
+            try:
+                if ip in ipaddress.ip_network(cidr, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
+    if os.environ.get("FLY_APP_NAME"):
+        return ip.is_private or ip.is_loopback
+    return False
+
+
+def consume_login_attempt(email: str) -> tuple[bool, int]:
+    """Count one sign-in attempt against *email*'s own allowance.
+
+    Independent of the per-client limit: guessing one account's password from
+    many addresses still hits this.  Returns ``(allowed, retry_after_seconds)``;
+    always allowed when rate limiting is disabled.
+    """
+    return _consume_account(email, "login-account", "NUBI_RATELIMIT_LOGIN_PER_ACCOUNT_RPM", 10)
+
+
+def consume_password_reset_request(email: str) -> tuple[bool, int]:
+    """Count one forgot-password request against *email*'s own allowance.
+
+    Its own bucket: asking for reset links must not use up sign-in attempts, or
+    the reverse.  Counted whether or not an account exists, so being refused
+    says nothing about that.  Same return value as :func:`consume_login_attempt`.
+    """
+    return _consume_account(
+        email, "password-reset-account", "NUBI_RATELIMIT_PASSWORD_RESET_PER_ACCOUNT_RPM", 5
+    )
+
+
+def _consume_account(email: str, bucket: str, env: str, default_rpm: int) -> tuple[bool, int]:
+    """Take one token from *email*'s *bucket*, sized by the *env* variable."""
+    if not _cfg.enabled:
+        return True, 0
+    try:
+        rpm = max(1, int(os.environ.get(env, str(default_rpm))))
+    except ValueError:
+        rpm = default_rpm
+    digest = hashlib.sha256(str(email or "").strip().lower().encode("utf-8")).hexdigest()[:32]
+    key = (f"acct:{digest}", bucket)
+    client = get_redis()
+    if client is not None:
+        try:
+            return _redis_consume(client, key, rpm, time.time())
+        except Exception:  # noqa: BLE001 — degrade to the in-process bucket
+            pass
+    now = time.monotonic()
+    _maybe_cleanup(now)
+    return _get_or_create_bucket(key, rpm).consume(now)
+
+
+def consume_invite_email(org_id: str, inviter_id: str, email: str) -> tuple[bool, str | None]:
+    """Decide whether one org invite email may be sent.
+
+    Checks three buckets in order and stops at the first refusal, so a
+    re-invite refused by the cooldown does not use up the hourly allowances:
+
+    1. *email* in *org_id*: one email per ``NUBI_INVITE_EMAIL_COOLDOWN_MINUTES``
+       (default 10) → ``"cooldown"``.
+    2. The inviter, across all their orgs:
+       ``NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR`` (default 20) → ``"limit"``.
+    3. The org: ``NUBI_RATELIMIT_INVITE_EMAILS_PER_ORG_HOUR`` (default 50) → ``"limit"``.
+
+    Returns ``(True, None)`` or ``(False, reason)``. Always allowed when rate
+    limiting is disabled (``NUBI_RATELIMIT_ENABLED``), like the sign-in and
+    reset caps; hosted deployments should keep it on.
+    """
+    if not _cfg.enabled:
+        return True, None
+    address = str(email or "").strip().lower()
+    digest = hashlib.sha256(f"{org_id}:{address}".encode("utf-8")).hexdigest()[:32]
+    cooldown_s = 60 * max(1, _int_env("NUBI_INVITE_EMAIL_COOLDOWN_MINUTES", 10))
+    if not _consume_window(f"invitee:{digest}", "invite-email-cooldown", 1, cooldown_s):
+        return False, "cooldown"
+    per_inviter = max(1, _int_env("NUBI_RATELIMIT_INVITE_EMAILS_PER_INVITER_HOUR", 20))
+    if not _consume_window(f"user:{inviter_id}", "invite-email-inviter", per_inviter, 3600):
+        return False, "limit"
+    per_org = max(1, _int_env("NUBI_RATELIMIT_INVITE_EMAILS_PER_ORG_HOUR", 50))
+    if not _consume_window(f"org:{org_id}", "invite-email-org", per_org, 3600):
+        return False, "limit"
+    return True, None
+
+
+def _consume_window(identity: str, bucket: str, count: int, window_s: int) -> bool:
+    """Take one token from a bucket of *count* tokens that refills fully over
+    *window_s* seconds (no burst factor). Redis when available, else in-process."""
+    key = (identity, bucket)
+    capacity = float(count)
+    refill_rate = count / float(window_s)
+    client = get_redis()
+    if client is not None:
+        try:
+            allowed, _ = _redis_consume(
+                client, key, 0, time.time(),
+                capacity=capacity, refill_rate=refill_rate, ttl=window_s,
+            )
+            return allowed
+        except Exception:  # noqa: BLE001 — degrade to the in-process bucket
+            pass
+    now = time.monotonic()
+    _maybe_cleanup(now)
+    allowed, _ = _get_or_create_bucket(
+        key, 0, capacity=capacity, refill_rate=refill_rate
+    ).consume(now)
+    return allowed
+
+
 def _client_ip(request: Request) -> str | None:
     """Return the *trusted* client IP, or ``None`` if none is available.
 
@@ -607,7 +755,18 @@ def _client_ip(request: Request) -> str | None:
     """
     # 1. Real TCP peer (preferred, non-forgeable at this layer).
     if request.client and request.client.host:
-        return request.client.host
+        peer = request.client.host
+        # Behind the platform proxy every request arrives from the proxy's
+        # address, so the per-client key is the address the PROXY reports —
+        # and only when the peer really is that proxy.
+        if _is_trusted_proxy(peer):
+            reported = request.headers.get("fly-client-ip", "").strip()
+            if reported:
+                try:
+                    return str(ipaddress.ip_address(reported))
+                except ValueError:
+                    pass
+        return peer
 
     # 2. Fallback: RIGHT-most XFF entry (appended by the trusted proxy).
     #    Never the left-most — that is the attacker-controlled value.
@@ -684,10 +843,25 @@ def _extract_verified_identity(request: Request) -> tuple[str | None, bool]:
     is_embed = identity.kind == "embed"
 
     if org:
-        return f"org:{org}", is_embed
+        # Embed traffic gets its own bucket: an externally-issued token must
+        # never be able to drain the org's first-party allowance.
+        return (f"embed:{org}" if is_embed else f"org:{org}"), is_embed
 
     # Verified token but no org claim: fall back to IP (unusual but safe).
     return None, is_embed
+
+
+def _bucket_identity(request: Request, route_class: str, token_key: str | None) -> str:
+    """The identity half of the bucket key for *route_class*.
+
+    Credential endpoints are always keyed by the client address — holding a
+    valid token for some org must not buy a separate allowance for guessing
+    credentials. Everything else prefers the verified token key.
+    """
+    if token_key is not None and route_class != "auth":
+        return token_key
+    ip = _client_ip(request)
+    return f"ip:{ip}" if ip else _UNKNOWN_IDENTITY
 
 
 # Opaque credentials (API keys, OAuth access tokens) aren't JWTs, so
@@ -841,15 +1015,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if is_verified_embed and _is_embed_exempt_path(path):
             return await call_next(request)
 
-        if token_key is None:
+        if token_key is None and route_class != "auth":
             token_key = await _opaque_identity(request)
 
-        # Identity: use verified org key when available; else IP fallback.
-        if token_key is not None:
-            identity = token_key
-        else:
-            ip = _client_ip(request)
-            identity = f"ip:{ip}" if ip else _UNKNOWN_IDENTITY
+        # Identity: verified org key when available (never on credential
+        # endpoints); else IP fallback.
+        identity = _bucket_identity(request, route_class, token_key)
 
         # FINDING 3: we do NOT pass 'unknown' through unthrottled.  When the
         # caller can't be identified they share a single conservative bucket

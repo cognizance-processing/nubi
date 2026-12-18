@@ -17,7 +17,8 @@
  * ---------
  * - Calls echarts.init() on a ref div once on mount; disposes on unmount.
  * - Calls chart.setOption(option) whenever `option` changes — merged while
- *   `replaceKey` is unchanged, replaced (notMerge) when it changes.
+ *   `replaceKey` is unchanged, replaced (notMerge) when it changes. `graphic`
+ *   is always replaced (replaceMerge), so stale overlay elements never linger.
  * - ResizeObserver watches the container div and calls chart.resize() so the
  *   chart is always responsive to its parent (works on mobile without JS window resize).
  * - Registers event listeners from `onEvents` after init, removes them on unmount.
@@ -34,6 +35,16 @@ import { attachECharts } from '../lib/maps.js'
 // module, so hand it to the registry at import time; any GeoJSON registered
 // before or after is flushed through.
 attachECharts(echarts)
+
+/**
+ * Component main types that `setOption` replaces rather than merges, even while
+ * `replaceKey` is unchanged. ECharts merges `graphic` elements by index, so a
+ * graphic that changes shape (text → group, e.g. the pie/donut centre label) or
+ * disappears (centre label turned off) would otherwise leave a stale element
+ * drawn on the chart. Listing it here makes the new option's graphic the whole
+ * set: absent in the new option → removed.
+ */
+export const SET_OPTION_REPLACE_MERGE = ['graphic']
 
 export default function EChart({ option, height = 320, theme, onEvents, replaceKey }: {
   option: Record<string, any>
@@ -102,9 +113,15 @@ export default function EChart({ option, height = 320, theme, onEvents, replaceK
     // notMerge: false  → ECharts merges intelligently (faster for live updates)
     // notMerge: true   → only when replaceKey changed (e.g. treemap → bar), so the
     //                    previous chart type's series/visualMap/legend are dropped
+    // replaceMerge     → `graphic` is always replaced, never merged by index
+    //                    (see SET_OPTION_REPLACE_MERGE)
     // lazyUpdate: false → render immediately
     try {
-      chart.setOption(option, { notMerge: appliedKeyRef.current !== replaceKey, lazyUpdate: false })
+      chart.setOption(option, {
+        notMerge: appliedKeyRef.current !== replaceKey,
+        replaceMerge: SET_OPTION_REPLACE_MERGE,
+        lazyUpdate: false,
+      })
       appliedKeyRef.current = replaceKey
       setRenderError(null)
     } catch (err) {

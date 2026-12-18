@@ -241,3 +241,36 @@ export const FILTER_SHELL_CLS =
  */
 export const FILTER_LABEL_CLS =
   'shrink-0 text-[10.5px] font-semibold text-muted/80 uppercase tracking-[0.06em] leading-none truncate'
+
+/**
+ * Box classes for a filter control (select, multiselect, date range, text).
+ *
+ * Filter boxes are the one rounded, outlined and raised control on a board,
+ * so readers spot a board's filters at a glance. Radius, outline and shadow
+ * are theme tokens (--radius-filter, --border-filter, --shadow-filter in
+ * index.css). The outline stays the same once a value is picked: the dot,
+ * chips or text inside the box show that a filter is applied.
+ */
+export const FILTER_BOX_CLS =
+  'rounded-filter border border-filter bg-surface shadow-filter hover:border-fg'
+
+/**
+ * Which option list a filter shows (FilterWidget).
+ *
+ * A filter whose options come from its own query (search mode, or a list
+ * linked to other filters through options_params refs) shows that query's
+ * answer once it has arrived, even when the answer is empty. A linked list
+ * that the other picks leave empty must offer nothing: falling back to the
+ * list loaded when the board opened offered values that match none of the
+ * other picks, and picking one emptied every box. Until the first answer
+ * arrives, and for a plain static filter, the list SpecRenderer's loader
+ * fetched (the seed) is shown.
+ */
+export function chooseFilterOptions<T>({ live, loaded, queryOptions, seedOptions }: {
+  live: boolean
+  loaded: boolean
+  queryOptions: T[]
+  seedOptions: T[]
+}): T[] {
+  return live && loaded ? queryOptions : seedOptions
+}

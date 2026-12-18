@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import Request
 
+from app import request_memo
 from app.db import fetchrow
 from app.errors import AppError
 from app.repos.provider import Repo
@@ -46,6 +47,36 @@ api_key_org_pin: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 host_mode_org_pin: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "host_mode_org_pin", default=None
 )
+
+# A standard (non-host-mode) embed token verified by an organisation's own
+# issuer can only ever act in that organisation.  Membership is still
+# required; this narrows which membership counts.
+embed_issuer_org: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "embed_issuer_org", default=None
+)
+
+
+async def _embed_issuer_org_or_none(
+    user_id: str, repo: "Repo", requested: str = ""
+) -> str | None:
+    """Return the issuer's org for an embed token bound to one, else ``None``.
+
+    Raises 403 when the request names a different org or the token's subject
+    is not a member of the issuer's org — the subject is whatever the issuer
+    signed, so it must never select another organisation.
+    """
+    bound = embed_issuer_org.get()
+    if not bound:
+        return None
+    refused = AppError(
+        "forbidden", "This embed token is scoped to a different organisation.", 403
+    )
+    if requested and requested != bound:
+        raise refused
+    if not await _user_is_member(user_id, bound, repo):
+        raise refused
+    return bound
+
 
 
 # ── Org resolution helpers ────────────────────────────────────────────────────
@@ -85,6 +116,10 @@ async def get_user_org(user_id: str, repo: Repo) -> str:
     if host_pinned:
         return host_pinned
 
+    bound = await _embed_issuer_org_or_none(user_id, repo)
+    if bound:
+        return bound
+
     # InMemoryRepo exposes get_org_for_user(); use it when available.
     if hasattr(repo, "get_org_for_user"):
         org_id = repo.get_org_for_user(user_id)  # type: ignore[attr-defined]
@@ -118,20 +153,55 @@ async def _user_is_member(user_id: str, org_id: str, repo: Repo) -> bool:
         key = f"{org_id}:{user_id}"
         return key in repo._org_members  # type: ignore[attr-defined]
 
-    row = await fetchrow(
-        """
-        SELECT 1 FROM org_members
-        WHERE user_id = $1::uuid
-          AND org_id  = $2::uuid
-        LIMIT 1
-        """,
-        user_id,
-        org_id,
-    )
-    return row is not None
+    # One request asks this several times (org resolution, role gates, the
+    # audit trail). A role already read for this pair proves membership too.
+    if request_memo.peek(("org_role", user_id, org_id)) is not None:
+        return True
+
+    async def _load() -> bool | None:
+        # Read the role too: the role gates that follow then need no query.
+        row = await fetchrow(
+            """
+            SELECT role FROM org_members
+            WHERE user_id = $1::uuid
+              AND org_id  = $2::uuid
+            LIMIT 1
+            """,
+            user_id,
+            org_id,
+        )
+        if row is None:
+            return None
+        try:
+            role = dict(row).get("role")
+        except (TypeError, ValueError):
+            role = None
+        if role:
+            request_memo.remember(("org_role", user_id, org_id), role, shared=True)
+        return True
+
+    # Shared across requests (positive answers only); see app.request_memo.
+    return bool(await request_memo.shared_memoized(("org_member", user_id, org_id), _load))
 
 
 async def resolve_org_id(user_id: str, repo: Repo, request: Request) -> str:
+    """Resolve the effective org_id for the current request (membership-checked).
+
+    Also records what was resolved on ``request.state`` (``resolved_org_id`` /
+    ``resolved_user_id``) so cross-cutting code that runs after the handler —
+    the audit middleware — can attribute the request without trusting a header.
+    See :func:`_resolve_org_id` for the resolution rules.
+    """
+    org_id = await _resolve_org_id(user_id, repo, request)
+    try:
+        request.state.resolved_org_id = str(org_id)
+        request.state.resolved_user_id = str(user_id)
+    except Exception:  # noqa: BLE001 — attribution only; never affects the request
+        pass
+    return org_id
+
+
+async def _resolve_org_id(user_id: str, repo: Repo, request: Request) -> str:
     """Resolve the effective org_id for the current request.
 
     The caller may pass ``X-Org-Id`` to switch to a different org.  We verify
@@ -189,6 +259,10 @@ async def resolve_org_id(user_id: str, repo: Repo, request: Request) -> str:
         return host_pinned
 
     requested_org_id = request.headers.get("x-org-id", "").strip()
+
+    bound = await _embed_issuer_org_or_none(user_id, repo, requested_org_id)
+    if bound:
+        return bound
 
     if not requested_org_id:
         # No header — use the default org.
@@ -299,3 +373,20 @@ def require_not_embed(identity: "VerifiedIdentity", action: str) -> None:
     """
     if identity.kind == "embed":
         raise AppError("forbidden", f"Embed tokens cannot {action}.", 403)
+
+
+def forget_membership(user_id: str | None = None, org_id: str | None = None) -> None:
+    """Drop cached membership/role answers after ``org_members`` changed.
+
+    Pass both ids for one membership, only *org_id* for a whole org (deleted),
+    or only *user_id* for every org of one user.
+    """
+
+    def _match(key: object) -> bool:
+        if not (isinstance(key, tuple) and len(key) == 3 and key[0] in ("org_member", "org_role")):
+            return False
+        return (user_id is None or str(key[1]) == str(user_id)) and (
+            org_id is None or str(key[2]) == str(org_id)
+        )
+
+    request_memo.forget_matching(_match)

@@ -34,10 +34,85 @@ the capability-gated RLS refusal. Do not add a second path — add a parameter.
 
 from __future__ import annotations
 
+import asyncio
+
 from typing import Any, Callable
 
 from app.connectors.registry import get_connector_registry
 from app.errors import AppError
+
+
+def template_claims(plan_claims: Any, org_id: str | None) -> dict[str, Any]:
+    """The claims a per-tenant datastore template may be resolved against.
+
+    Built only from verified material: the caller's policy claims (taken from
+    the verified token by the route) and the organisation the server resolved
+    for the request.  ``org`` is ALWAYS the server-resolved organisation — a
+    claim of the same name can never replace it.
+    """
+    source = dict(plan_claims or {})
+    policies = source.pop("policies", None)
+    claims: dict[str, Any] = {k: v for k, v in source.items() if k != "org"}
+    if isinstance(policies, dict):
+        claims.update({k: v for k, v in policies.items() if k != "org"})
+    if org_id:
+        claims["org"] = str(org_id)
+    return claims
+
+
+def merge_connector_secret(cfg: dict, ctype: str | None, secret: dict) -> None:
+    """Merge a connector's decrypted secret blob into its config, in place.
+
+    The ONE implementation used by every code path that builds a connector.
+    Non-secret config keys win over the blob, except request headers, where
+    the stored secret headers are layered on top of the non-secret ones.
+    """
+    if not secret:
+        return
+    if ctype == "http_json":
+        headers: dict = dict(cfg.get("headers") or {})
+        stored = secret.get("headers")
+        if isinstance(stored, dict):
+            headers.update(stored)
+        if "token" in secret:
+            headers["Authorization"] = f"Bearer {secret['token']}"
+        elif "api_key" in secret:
+            headers["X-API-Key"] = secret["api_key"]
+        cfg["headers"] = headers
+        for k, v in secret.items():
+            if k not in ("headers", "token", "api_key") and k not in cfg:
+                cfg[k] = v
+        return
+    if ctype == "postgres":
+        # A stored connection string is used as-is; otherwise the password is
+        # combined with the non-secret host/port/db/user parts by the caller.
+        if "dsn" in secret and "dsn" not in cfg:
+            cfg["dsn"] = secret["dsn"]
+        if "password" not in cfg:
+            cfg["password"] = secret.get("password", "")
+        return
+    if ctype == "bigquery":
+        if "service_account_json" in secret:
+            cfg["service_account_json"] = secret["service_account_json"]
+        return
+    for k, v in secret.items():
+        if k not in cfg:
+            cfg[k] = v
+
+
+async def get_datastore(repo: Any, org_id: str | None, datastore_id: str) -> dict[str, Any] | None:
+    """Load a datastore row, at most once per request.
+
+    The query path reads the same row up to three times (dialect choice, RLS
+    setup, connector resolution). Callers treat the row as read-only — they
+    copy ``config`` before changing it — so sharing one dict is safe.
+    """
+    from app import request_memo  # noqa: PLC0415
+
+    return await request_memo.memoized(
+        ("datastore", str(org_id), str(datastore_id)),
+        lambda: repo.get("datastores", org_id, datastore_id),
+    )
 
 
 async def resolve_datastore_connector(
@@ -81,7 +156,7 @@ async def resolve_datastore_connector(
     _conn_kind = "unknown"
 
     if ds is None:
-        ds = await repo.get("datastores", org_id, effective_datastore_id)
+        ds = await get_datastore(repo, org_id, effective_datastore_id)
     if ds is None:
         raise AppError(
             "datastore_not_found",
@@ -111,9 +186,8 @@ async def resolve_datastore_connector(
             _template_cfg = None  # module absent — skip gracefully
 
         if _template_cfg:
-            _rls_claims: dict = dict(physical_plan.rls_claims or {})
             _resolved_fields = _get_tmpl_resolver().resolve_config(
-                _template_cfg, _rls_claims
+                _template_cfg, template_claims(physical_plan.rls_claims, org_id)
             )
             # Merge resolved fields into cfg — they override static config keys.
             cfg.update(_resolved_fields)
@@ -125,7 +199,7 @@ async def resolve_datastore_connector(
     # config to route to a vault-backed resolver.  Failure is hard — any
     # exception from the resolver propagates (no silent fallback to wrong-tenant
     # credentials).
-    _rls_claims_for_secret: dict = dict(physical_plan.rls_claims or {})
+    _rls_claims_for_secret: dict = template_claims(physical_plan.rls_claims, org_id)
     try:
         from app.connectors.secret_resolver import get_resolver as _get_resolver
 
@@ -150,31 +224,14 @@ async def resolve_datastore_connector(
             _secret = None
 
     if _secret:
-        if ctype == "postgres":
-            if "dsn" not in cfg and "password" not in cfg:
-                cfg["password"] = _secret.get("password", "")
-            elif "password" not in cfg:
-                cfg["password"] = _secret.get("password", "")
-        elif ctype == "http_json":
-            _headers: dict = dict(cfg.get("headers") or {})
-            if "token" in _secret:
-                _headers["Authorization"] = f"Bearer {_secret['token']}"
-            elif "api_key" in _secret:
-                _headers["X-API-Key"] = _secret["api_key"]
-            cfg["headers"] = _headers
-        elif ctype == "bigquery":
-            if "service_account_json" in _secret:
-                cfg["service_account_json"] = _secret["service_account_json"]
-        else:
-            for k, v in _secret.items():
-                if k not in cfg:
-                    cfg[k] = v
+        merge_connector_secret(cfg, ctype, _secret)
 
     # ── Network-mode resolution (M22-A / M22-B VPC bridge) ────────────────────
     from app.connectors.network import (
         effective_network as _effective_network,
         resolve_network as _resolve_network,
         resolve_network_async as _resolve_network_async,
+        apply_network_target as _apply_network_target,
     )
 
     # Config wins over the legacy top-level columns (see effective_network).
@@ -195,8 +252,7 @@ async def resolve_datastore_connector(
         _resolve_network(cfg, _bridge)
     elif _mode == "bridge" and _bridge is not None:
         _target = await _resolve_network_async(cfg, _bridge)
-        cfg["host"] = _target.host
-        cfg["port"] = _target.port
+        _apply_network_target(cfg, _target)
         _net_cleanup = _target.cleanup
     else:
         _resolve_network(cfg, _bridge)
@@ -204,55 +260,17 @@ async def resolve_datastore_connector(
     # ── Build the connector ───────────────────────────────────────────────────
     factory = get_connector_registry().get(ctype)
     if ctype == "duckdb":
-        _db_path = cfg.get("database") or cfg.get("path")
-        if _db_path and _db_path != ":memory:":
-            import duckdb
+        # One shared, hardened open path for every duckdb datastore config —
+        # see connect_duckdb_datastore.
+        from app.connectors.duckdb_conn import connect_duckdb_datastore
 
-            _conn = duckdb.connect(database=_db_path, read_only=True)
-            from app.connectors.duckdb_conn import harden_connection as _harden
-
-            _harden(_conn, disable_external_access=True)
-            connector = factory(_conn)
-        else:
-            import duckdb as _duckdb_mem
-
-            _mem_conn = _duckdb_mem.connect(database=":memory:")
-            # Execute view_sql if present — e.g. the local-parquet demo/sample
-            # datastore config registers ``CREATE VIEW <t> AS
-            # read_parquet('<local path>')`` statements here (see
-            # app.demo_bundle.local_parquet_datastore_config).
-            _view_sql: str | None = cfg.get("view_sql")
-            if _view_sql:
-                for _stmt in _view_sql.split(";"):
-                    _stmt = _stmt.strip()
-                    if not _stmt:
-                        continue
-                    try:
-                        _mem_conn.execute(_stmt)
-                    except Exception:  # noqa: BLE001
-                        pass
-            from app.connectors.duckdb_conn import harden_connection as _harden
-            from app.demo_bundle import LOCAL_PARQUET_DIR
-
-            # The only view_sql source for a ":memory:" duckdb datastore is
-            # the local-parquet demo/sample config, which points at
-            # LOCAL_PARQUET_DIR — allow-list just that directory rather than
-            # leaving external access (incl. local-file reads) wide open.
-            _harden(
-                _mem_conn,
-                disable_external_access=True,
-                allowed_directories=[str(LOCAL_PARQUET_DIR)],
-            )
-            connector = factory(_mem_conn)
+        connector = factory(
+            await asyncio.to_thread(connect_duckdb_datastore, cfg, org_id)
+        )
     elif ctype == "postgres":
-        _dsn: str | None = cfg.get("dsn")
-        if _dsn is None:
-            _host = cfg.get("host", "localhost")
-            _port = cfg.get("port", 5432)
-            _dbname = cfg.get("dbname") or cfg.get("database") or "postgres"
-            _user = cfg.get("user") or cfg.get("username") or "postgres"
-            _password = cfg.get("password", "")
-            _dsn = f"postgresql://{_user}:{_password}@{_host}:{_port}/{_dbname}"
+        from app.connectors.registry import postgres_dsn  # noqa: PLC0415
+
+        _dsn = postgres_dsn(cfg)
         connector = factory(_dsn)
     else:
         connector = factory(cfg)

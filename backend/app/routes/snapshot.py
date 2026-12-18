@@ -42,6 +42,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from app.auth.deps import current_user, verified_identity
+from app.auth.roles import require_writer
 from app.auth.scopes import has_scope
 from app.auth.verify import VerifiedIdentity
 from app.embedding.public_export import export_public
@@ -68,7 +69,7 @@ frozen_router = APIRouter(prefix="/embed", tags=["snapshot"])
 # ---------------------------------------------------------------------------
 
 
-@router.post("/{board_id}/snapshot", status_code=200)
+@router.post("/{board_id}/snapshot", status_code=200, dependencies=[Depends(require_writer)])
 async def create_or_refresh_snapshot(
     board_id: str,
     request: Request,
@@ -155,7 +156,7 @@ async def list_board_snapshots(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/{board_id}/export/public", status_code=200)
+@router.post("/{board_id}/export/public", status_code=200, dependencies=[Depends(require_writer)])
 async def export_board_public(
     board_id: str,
     request: Request,
@@ -270,6 +271,11 @@ async def get_frozen_view(
             "Token does not carry the required scope: read:query",
             403,
         )
+
+    # A board-bound embed token only reaches the boards it names.
+    from app.routes.embed import require_board_in_token  # noqa: PLC0415
+
+    require_board_in_token(identity, dashboard_id)
 
     # ── Resolve org_id (embed token carries it; first-party looks it up) ──────
     if identity.kind == "embed" and identity.org:

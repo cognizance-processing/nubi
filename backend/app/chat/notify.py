@@ -229,7 +229,9 @@ def should_alert(config: dict[str, Any], state: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def channels_for(config: dict[str, Any], *, org_id: str | None = None) -> list[Any]:
+def channels_for(
+    config: dict[str, Any], *, org_id: str | None = None, sender: Any = None
+) -> list[Any]:
     """Build the list of delivery channels for *config*.
 
     Nubi ships email as its one app-settings channel (``ALERT_EMAIL_RECIPIENT``
@@ -241,7 +243,8 @@ def channels_for(config: dict[str, Any], *, org_id: str | None = None) -> list[A
     integration the org connected (``org_integrations``) is appended via
     :func:`app.notify.integrations.channels_for_org`. When nothing is
     configured the result is an empty list ⇒ ``notify_flow_run`` becomes a
-    no-op.
+    no-op. *sender* (an ``EmailSender``) is handed to those email channels;
+    ``None`` keeps the ``NullSender`` default.
 
     Returns
     -------
@@ -252,12 +255,12 @@ def channels_for(config: dict[str, Any], *, org_id: str | None = None) -> list[A
 
     # ── Per-org connected integrations ──────────────────────────────────────
     if org_id:
-        channels.extend(_org_integration_channels(org_id))
+        channels.extend(_org_integration_channels(org_id, sender))
 
     return channels
 
 
-def _org_integration_channels(org_id: str) -> list[Any]:
+def _org_integration_channels(org_id: str, sender: Any = None) -> list[Any]:
     """Resolve the org's connected-integration channels (best-effort, sync).
 
     ``channels_for_org`` is async; this helper runs it to completion so the
@@ -275,7 +278,7 @@ def _org_integration_channels(org_id: str) -> list[Any]:
             asyncio.get_running_loop()
         except RuntimeError:
             # No running loop — safe to drive the coroutine to completion.
-            return asyncio.run(channels_for_org(org_id))
+            return asyncio.run(channels_for_org(org_id, sender=sender))
         # We are already inside a running loop (async caller invoked the sync
         # helper). Resolving here would require nesting; skip rather than risk a
         # deadlock — async callers should prefer awaiting channels_for_org.
@@ -288,6 +291,53 @@ def _org_integration_channels(org_id: str) -> list[Any]:
     except Exception as exc:  # noqa: BLE001 — org integrations are best-effort.
         logger.warning("channels_for: org integration resolution failed: %s", exc)
         return []
+
+
+def _flow_alert_channels(config: dict[str, Any], org_id: Any) -> list[Any]:
+    """Channels for a flow-run alert: ``ALERT_EMAIL_RECIPIENT`` + org integrations.
+
+    Email goes through ``get_default_sender(purpose="alert")`` (SMTP when
+    ``SMTP_HOST`` is set and ``EMAIL_ALLOWED_PURPOSES`` allows ``alert``, else
+    a ``NullSender``). Best-effort: a sender/settings failure is logged and the
+    org integrations are still resolved (with the ``NullSender`` default).
+    """
+    sender: Any = None
+    channels: list[Any] = []
+    try:
+        from app.config import get_settings  # noqa: PLC0415
+        from app.jobs.report import get_default_sender  # noqa: PLC0415
+        from app.notify.channels import get_channel  # noqa: PLC0415
+
+        sender = get_default_sender(purpose="alert")
+        recipient = str(getattr(get_settings(), "ALERT_EMAIL_RECIPIENT", "") or "").strip()
+        if recipient:
+            channels.append(get_channel("email", {"recipient": recipient, "sender": sender}))
+    except Exception as exc:  # noqa: BLE001 — alerts are best-effort.
+        logger.warning("notify_flow_run: alert email sender/recipient setup failed: %s", exc)
+
+    channels.extend(channels_for(config, org_id=str(org_id) if org_id else None, sender=sender))
+
+    from app.notify.channels import dedupe_email_channels  # noqa: PLC0415
+
+    # App recipient + org integration can be the same inbox: send once.
+    return dedupe_email_channels(channels)
+
+
+def _as_alert_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Map a flow-run alert event onto the ``notify_alert`` event shape.
+
+    ``state`` → ``status``, ``flow_run_id`` → ``id``; ``name``, ``error`` and
+    ``org_id`` carry over. Used for the alert email's subject, plain part and
+    HTML card.
+    """
+    return {
+        "kind": event.get("kind") or "flow_run",
+        "status": event.get("state"),
+        "name": event.get("name") or event.get("flow_name"),
+        "id": event.get("flow_run_id") or event.get("id"),
+        "org_id": event.get("org_id"),
+        "error": event.get("error"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -328,16 +378,30 @@ def notify_flow_run(
         Count of channels that the message was sent to.
     """
     cfg = config or {}
-    _channels = channels if channels is not None else channels_for(cfg)
+    is_flow_run = (event.get("kind") or "flow_run") == "flow_run"
+    if channels is not None:
+        _channels = channels
+    elif is_flow_run:
+        _channels = _flow_alert_channels(cfg, event.get("org_id"))
+    else:
+        _channels = channels_for(cfg)
     if not _channels:
         logger.debug("notify_flow_run: no channels configured — no-op.")
         return 0
 
     text = format_flow_alert(event)
+    alert_event = _as_alert_event(event) if is_flow_run else None
     sent = 0
     for ch in _channels:
         try:
-            ch.send(text, image_png)
+            # Flow-run alerts go out as the branded HTML + plain alert email
+            # (EmailChannel.send_alert); watch alerts and channels without
+            # send_alert keep the plain ``send``.
+            send_alert = getattr(ch, "send_alert", None) if alert_event else None
+            if callable(send_alert):
+                send_alert(alert_event, text, image_png)
+            else:
+                ch.send(text, image_png)
             sent += 1
         except Exception as exc:  # noqa: BLE001
             logger.error(

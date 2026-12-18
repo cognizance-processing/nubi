@@ -38,14 +38,15 @@
  *   server independently verifies the token signature and re-enforces the lock.
  */
 
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import { lazy, Suspense, useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useParams, useLocation, Link, useSearchParams, useNavigate } from 'react-router-dom'
 import { ArrowLeft, Pencil, Eye, Rocket, Sun, Moon, MoreVertical, Trash2, History, Undo2 } from 'lucide-react'
 import { get, del } from '../lib/api.js'
+import { prefetchDemoData } from '../lib/wasmRuntime.js'
+import { canCapture, captureBoardThumbnail } from '../lib/boardThumbnailCapture.js'
 import DashboardView from '../dashboards/DashboardView.jsx'
 import SpecRenderer from '../dashboards/SpecRenderer.jsx'
 import { backgroundToCss } from '../dashboards/widgetHtml.js'
-import EditorShell from '../editor/EditorShell.jsx'
 import { useUi } from '../contexts/UiContext.jsx'
 import { useEnv } from '../contexts/EnvContext.jsx'
 import { pushToLive, resolveLiveEnvKey, resolveLiveRender, canPushToLive } from '../lib/liveBoard.js'
@@ -72,6 +73,11 @@ import { BoardHealthProvider, BoardErrorBanner } from '../dashboards/widgets/boa
 import { restoreVersion } from '../lib/versions.js'
 import { summarizeSpecChanges, describeChanges, describeBreakdown, relativeTime } from '../editor/boardMeta.js'
 import '../dashboards/widgets/chrome.css'
+
+// The editor (and the Monaco/code views it pulls in) is only needed in edit
+// mode, which most visits never enter: load it on first use instead of with
+// every board view.
+const EditorShell = lazy(() => import('../editor/EditorShell.jsx'))
 
 // ---------------------------------------------------------------------------
 // Built-in sample dashboard HTML
@@ -733,6 +739,12 @@ export default function DashboardViewPage({ edit = false }) {
 
     let cancelled = false
 
+    // Ask for the demo routing map NOW, alongside the board, not after it.
+    // Every unfiltered widget waits on that map before sending its query, and
+    // it used to be requested only once the board had arrived and the renderer
+    // mounted — a full extra request of dead time in front of every widget.
+    prefetchDemoData()
+
     async function load() {
       setLoading(true)
       setError(null)
@@ -887,7 +899,12 @@ export default function DashboardViewPage({ edit = false }) {
   // functional updater); only the shareable link lost them. So coalesce: merge
   // pending writes into a ref and flush them in a single update.
   const pendingVarWrites = useRef(null)
-  const handleVariableChange = useCallback((name, value) => {
+  const handleVariableChange = useCallback((name, value, meta?: { auto?: boolean }) => {
+    // A value a filter picked for itself (auto_select_first) is the board's
+    // default view: keep it out of the URL. A link then always opens on the
+    // current default, and the board still counts as "filters untouched" for
+    // its gallery picture (see captureOk below).
+    if (meta?.auto) return
     if (pendingVarWrites.current) {
       // A flush is already scheduled — just join this write to it.
       pendingVarWrites.current.push([name, value])
@@ -945,6 +962,31 @@ export default function DashboardViewPage({ edit = false }) {
     () => (isLive && spec && draftSpec ? summarizeSpecChanges(spec, draftSpec) : null),
     [isLive, spec, draftSpec],
   )
+
+  // The gallery card's picture: a screenshot of this page, taken here because
+  // this is where the board is already rendered for real (see
+  // lib/boardThumbnailCapture). Only the board as everyone first meets it is
+  // worth keeping — first tab, default filters, light theme — and only when the
+  // spec on screen is the draft row the card stands for: a never-pushed board,
+  // or a live version with no unpushed changes.
+  const firstTabId = spec?.tabs?.[0]?.id ?? null
+  const captureOk = !loading && renderMode === 'spec' && Boolean(boardId) && id !== 'sample' && canCapture({
+    canWrite,
+    theme: pageTheme,
+    isEditing: edit,
+    isEmbed: isEmbedView,
+    onFirstTab: activeTabId === firstTabId,
+    filtersUntouched: Object.keys(initialVariables).length === 0,
+    showsCardVersion: !isLive || changeSummary?.total === 0,
+  })
+  useEffect(() => {
+    if (!captureOk) return
+    const root = document.querySelector('[data-dashboard-root]')
+    if (!(root instanceof HTMLElement)) return
+    const ctl = new AbortController()
+    void captureBoardThumbnail({ boardId, updatedAt, root, signal: ctl.signal })
+    return () => ctl.abort()
+  }, [captureOk, boardId, updatedAt])
 
   // A viewer (or anyone) landing on /d/:id/edit for an uneditable board is sent
   // back to live rather than shown a broken half-editor. Waits for `loading` so
@@ -1121,14 +1163,16 @@ export default function DashboardViewPage({ edit = false }) {
           data-testid="dashboard-edit-surface"
           aria-hidden={!isEdit}
         >
-          <EditorShell
-            key={editorKey}
-            boardId={boardId ?? id}
-            onDirtyChange={setDraftDirty}
-            onSaved={handleEditorSaved}
-            onSpecChange={setDraftSpec}
-            onSetSave={registerEditorSave}
-          />
+          <Suspense fallback={<div className="flex-1 p-6"><Skeleton className="h-full w-full" /></div>}>
+            <EditorShell
+              key={editorKey}
+              boardId={boardId ?? id}
+              onDirtyChange={setDraftDirty}
+              onSaved={handleEditorSaved}
+              onSpecChange={setDraftSpec}
+              onSetSave={registerEditorSave}
+            />
+          </Suspense>
         </div>
       )}
 

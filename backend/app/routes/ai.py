@@ -93,6 +93,7 @@ from app.auth.deps import current_user, verified_identity
 from app.auth.roles import require_writer
 from app.auth.verify import VerifiedIdentity
 from app.compute.metering import record_usage
+from app.auth.roles import tool_claims as _tool_claims
 from app.errors import AppError
 from app.features import enforce_quota
 from app.repos.provider import Repo, get_repo
@@ -129,6 +130,14 @@ async def _resolve_org_id(user: dict[str, Any], request: Request | None = None) 
         if request is not None:
             return await resolve_org_id(str(user["id"]), repo, request)
         return await get_user_org(str(user["id"]), repo)
+    except AppError as exc:
+        # A REFUSAL (the caller asked for an org they are not a member of, or
+        # a key pinned elsewhere) must stay a refusal — swallowing it would
+        # continue the request with no org at all.
+        if exc.status == 403:
+            raise
+        logger.warning("ai: could not resolve org for user=%s", user.get("id"))
+        return None
     except Exception:  # noqa: BLE001 — attribution is best-effort, never a 500
         logger.warning(
             "ai: could not resolve org for user=%s — "
@@ -136,6 +145,37 @@ async def _resolve_org_id(user: dict[str, Any], request: Request | None = None) 
             user.get("id"),
         )
         return None
+
+
+#: Background agent turns currently running, per user (this worker).
+_ASYNC_JOBS: dict[str, int] = {}
+
+
+def _async_job_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("NUBI_AI_ASYNC_MAX_PER_USER", "2")))
+    except (ValueError, TypeError):
+        return 2
+
+
+def _claim_async_slot(user_id: str) -> None:
+    """Reserve a background-turn slot for *user_id*, or raise 429."""
+    running = _ASYNC_JOBS.get(user_id, 0)
+    if running >= _async_job_limit():
+        raise AppError(
+            "too_many_background_jobs",
+            "You already have background AI tasks running. Wait for one to finish.",
+            429,
+        )
+    _ASYNC_JOBS[user_id] = running + 1
+
+
+def _release_async_slot(user_id: str) -> None:
+    remaining = _ASYNC_JOBS.get(user_id, 0) - 1
+    if remaining > 0:
+        _ASYNC_JOBS[user_id] = remaining
+    else:
+        _ASYNC_JOBS.pop(user_id, None)
 
 
 async def _prepare_ai_call(
@@ -165,6 +205,16 @@ async def _prepare_ai_call(
     from app.features import resolve_ai_provider  # noqa: PLC0415
 
     provider, is_byo = await resolve_ai_provider(org_id)
+
+    # Spend ceiling — every AI route passes through here.  Only real providers
+    # can spend, and an org on its own vendor key is not spending the
+    # operator's money.
+    from app.ai.provider import NullProvider  # noqa: PLC0415
+
+    if not isinstance(provider, NullProvider) and not is_byo:
+        from app.ai.cost_ceiling import check_chat_budget  # noqa: PLC0415
+
+        await check_chat_budget(str(org_id or ""), str(user.get("id", "")))
     return provider, org_id, is_byo
 
 
@@ -208,6 +258,12 @@ async def _meter_ai_call(
         units=float(total_tokens),
         tier=endpoint,
     )
+
+    # Feed the daily spend ceiling (operator-key spend only).
+    if usd_cost > 0 and not is_byo:
+        from app.ai.cost_ceiling import record_chat_cost  # noqa: PLC0415
+
+        await record_chat_cost(str(org_id or ""), user_id, usd_cost)
 
     from app.features import meter_ai_usage  # noqa: PLC0415
 
@@ -320,7 +376,7 @@ async def ask(
     """
     provider, org_id, is_byo = await _prepare_ai_call(_user, request)
 
-    catalog = build_catalog()
+    catalog = build_catalog(org_id)
     grounding = ground(body.question, catalog)
     system_prompt, user_prompt = build_prompt(body.question, grounding)
     # Offload the blocking LLM call (+ any multi-round repair) to a thread so
@@ -394,7 +450,7 @@ async def create_dashboard(
 
     provider, org_id, is_byo = await _prepare_ai_call(_user, request)
 
-    catalog = build_catalog()
+    catalog = build_catalog(org_id)
     # Offload the blocking generate_dashboard_spec call (LLM + multi-round repair)
     # to a thread so the asyncio event loop is not blocked.
     spec = await asyncio.to_thread(
@@ -841,7 +897,8 @@ async def ai_context(
     if q:
         # Rank + filter via the deterministic grounding scorer so the response
         # only carries the queries most relevant to the agent's intent.
-        catalog = build_catalog()
+        # Rank over exactly the entries this caller may see (gated above).
+        catalog = build_catalog(caller_org, queries=all_queries)
         grounding = ground(q, catalog)
         # related_queries is an ordered (most-relevant-first) list of ids.
         ranked_ids = list(grounding.get("related_queries", []))
@@ -856,7 +913,13 @@ async def ai_context(
     # Additive: a `metrics` list alongside `queries` so an agent discovers the
     # governed semantic-layer definitions it can query via POST /metrics/{id}/query.
     metric_registry = _get_metric_registry()
-    all_metrics = _metrics_from(metric_registry)
+    # Start from this org's own + shared metrics, so the slug filter below can
+    # only ever narrow that set, even when it is unavailable.
+    all_metrics = (
+        list(metric_registry.for_org(caller_org))
+        if hasattr(metric_registry, "for_org")
+        else _metrics_from(metric_registry)
+    )
     # TENANT ISOLATION: keep only this org's query-backed metrics (by slug) plus
     # the in-code seeds (which belong to no tenant). Unscopable (no org / no DB)
     # leaves the list unfiltered — same fallback as GET /metrics.
@@ -980,17 +1043,10 @@ async def ai_chat(
     # Propagate any RLS policies from the verified token so that scoped
     # internal / service-to-service callers do not have their policies
     # silently stripped when the agent executes tool calls.
-    claims: dict[str, Any] = {
-        "kind": "access",
-        "sub": str(_user.get("id", "")),
-        "org": org_id,
-        "policies": dict(identity.policies or {}),
-        # Mirror _FIRST_PARTY_SCOPES (app/auth/verify.py): a real login session
-        # carries author:sql/author:metric, so the agent's own tool calls must
-        # too. Without these the "run query" tool's author:sql gate
-        # (app/ai/tools.py) 403s for every authenticated user.
-        "scope": ["read:*", "write:*", "author:sql", "author:metric"],
-    }
+    # The caller's real role and scope (never a fixed, elevated list) — a
+    # viewer's agent can read, a writer's agent can also author.
+    claims: dict[str, Any] = await _tool_claims(identity, org_id, get_repo())
+    claims["sub"] = str(_user.get("id", "")) or claims["sub"]
 
     # Convert Pydantic ChatMessage objects to plain dicts for the agent.
     messages = [{"role": m.role, "content": m.content} for m in body.messages]
@@ -1047,13 +1103,10 @@ async def ai_chat_stream(
 
     # Propagate any RLS policies from the verified token — same reasoning as
     # ai_chat above (defense-in-depth for scoped / service-to-service callers).
-    claims: dict[str, Any] = {
-        "kind": "access",
-        "sub": str(_user.get("id", "")),
-        "org": org_id,
-        "policies": dict(identity.policies or {}),
-        "scope": ["read:*", "write:*", "author:sql", "author:metric"],
-    }
+    # The caller's real role and scope (never a fixed, elevated list) — a
+    # viewer's agent can read, a writer's agent can also author.
+    claims: dict[str, Any] = await _tool_claims(identity, org_id, get_repo())
+    claims["sub"] = str(_user.get("id", "")) or claims["sub"]
     messages = [{"role": m.role, "content": m.content} for m in body.messages]
 
     timeout_s = _ai_turn_timeout()
@@ -1160,6 +1213,58 @@ def _persist_dashboard_from_actions(
 
 
 @api_router.post(
+    "/ai/actions/{action_id}/confirm",
+    tags=["ai"],
+    dependencies=[Depends(require_writer)],
+)
+async def confirm_ai_action(
+    action_id: str,
+    request: Request,
+    _user: dict[str, Any] = Depends(current_user),
+    identity: VerifiedIdentity = Depends(verified_identity),
+) -> dict[str, Any]:
+    """Run a destructive action the assistant proposed — as the confirming person.
+
+    The assistant can only *propose* deleting or replacing a dashboard.  This
+    is the person saying yes: the action runs with their own role and scope,
+    once, and only if it was proposed to them in this organisation.
+    """
+    import asyncio  # noqa: PLC0415
+
+    from app.ai import pending_actions  # noqa: PLC0415
+
+    org_id = await _resolve_org_id(_user, request)
+    claims = await _tool_claims(identity, org_id, get_repo())
+    claims["sub"] = str(_user.get("id", "")) or claims["sub"]
+    result = await asyncio.to_thread(
+        pending_actions.confirm,
+        action_id,
+        user_id=claims["sub"],
+        org_id=str(org_id or ""),
+        claims=claims,
+    )
+    return {"confirmed": True, "result": result}
+
+
+@api_router.post(
+    "/ai/actions/{action_id}/dismiss",
+    tags=["ai"],
+    status_code=204,
+    dependencies=[Depends(require_writer)],
+)
+async def dismiss_ai_action(
+    action_id: str,
+    request: Request,
+    _user: dict[str, Any] = Depends(current_user),
+) -> None:
+    """Drop an action the assistant proposed, without running it."""
+    from app.ai import pending_actions  # noqa: PLC0415
+
+    org_id = await _resolve_org_id(_user, request)
+    pending_actions.dismiss(action_id, user_id=str(_user.get("id", "")), org_id=str(org_id or ""))
+
+
+@api_router.post(
     "/ai/chat/async",
     response_model=ChatAsyncResponse,
     tags=["ai"],
@@ -1196,20 +1301,25 @@ async def ai_chat_async(
     provider, org_id, is_byo = await _prepare_ai_call(_user, request)
     project_id = await resolve_project_id_for_create(org_id, request)
 
-    claims: dict[str, Any] = {
-        "kind": "access",
-        "sub": str(_user.get("id", "")),
-        "org": org_id,
-        "policies": dict(identity.policies or {}),
-        "scope": ["read:*", "write:*", "author:sql", "author:metric"],
-    }
+    # The caller's real role and scope (never a fixed, elevated list) — a
+    # viewer's agent can read, a writer's agent can also author.
+    claims: dict[str, Any] = await _tool_claims(identity, org_id, get_repo())
+    claims["sub"] = str(_user.get("id", "")) or claims["sub"]
     messages = [{"role": m.role, "content": m.content} for m in body.messages]
     prompt = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
     job_id = str(uuid.uuid4())
     user_id = str(_user.get("id", ""))
     user = _user  # captured for _meter_ai_call inside the closure
 
+    _claim_async_slot(user_id)
+
     async def _run() -> None:
+        try:
+            await _run_turn()
+        finally:
+            _release_async_slot(user_id)
+
+    async def _run_turn() -> None:
         store = get_notification_store()
         timeout_s = _ai_turn_timeout()
         try:
@@ -1364,7 +1474,7 @@ async def generate_sql_endpoint(
 
     provider, org_id, is_byo = await _prepare_ai_call(_user, request)
 
-    catalog = build_catalog()
+    catalog = build_catalog(org_id)
     grounding = ground(body.question, catalog)
 
     # Offload the blocking generate_sql call (LLM + sqlglot validation)

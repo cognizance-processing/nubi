@@ -65,6 +65,7 @@ Router wiring (for main.py owner)
 from __future__ import annotations
 
 import asyncio
+import copy
 import csv
 import hashlib
 import io
@@ -75,7 +76,9 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
 
+from app import request_memo
 from app.auth.deps import current_user
+from app.auth.roles import require_writer
 from app.config import get_settings
 from app.dashboards.collect import (
     collect_board_data,
@@ -103,6 +106,29 @@ _EMBED_TOKEN_MAX_TTL_MIN = 15
 # ---------------------------------------------------------------------------
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_PLAIN_NUMBER_RE = re.compile(r"\A[+-]?\d+(\.\d+)?\Z")
+
+
+def csv_safe_cell(value: Any) -> Any:
+    """Return *value* in a form a spreadsheet will not evaluate.
+
+    A text cell that starts with ``=``, ``+``, ``-``, ``@`` (or a tab / carriage
+    return, or whitespace followed by one of those) is run as a formula by
+    spreadsheet applications.  Such cells get a leading apostrophe so they are
+    shown as text.  Real numbers — including numeric strings like ``-5`` — and
+    non-text values are left as they are; ``None`` becomes an empty cell.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return value
+    probe = value.lstrip(" ")
+    if probe.startswith(_CSV_FORMULA_PREFIXES) and not _CSV_PLAIN_NUMBER_RE.match(value.strip()):
+        return "'" + value
+    return value
+
+
 async def _load_board(board_id: str, user_id: str, repo: Repo, request: Request) -> dict[str, Any]:
     """Load an org-scoped board row or raise 404.
 
@@ -111,10 +137,16 @@ async def _load_board(board_id: str, user_id: str, repo: Repo, request: Request)
     simply not found.
     """
     org_id = await resolve_org_id(user_id, repo, request)
-    board = await repo.get("boards", org_id, board_id)
+    # The card-picture route loads the same board twice (screenshot lookup,
+    # then the render fallback). One read per request; each caller gets its
+    # own copy so neither can see the other's edits.
+    board = await request_memo.memoized(
+        ("board", str(org_id), str(board_id)),
+        lambda: repo.get("boards", org_id, board_id),
+    )
     if board is None:
         raise AppError("board_not_found", f"Board {board_id!r} not found.", 404)
-    return board
+    return copy.deepcopy(board)
 
 
 # ---------------------------------------------------------------------------
@@ -199,9 +231,9 @@ async def export_board_csv(
         writer.writerow([f"# widget: {t['widget_id']} (query: {t['query_id']})"])
         try:
             columns, rows = await run_query_rows(t["query_id"], org_id, repo, policies)
-            writer.writerow(columns)
+            writer.writerow([csv_safe_cell(c) for c in columns])
             for row in rows:
-                writer.writerow(["" if v is None else v for v in row])
+                writer.writerow([csv_safe_cell(v) for v in row])
         except AppError as exc:
             writer.writerow([f"# error: {exc.code} — {exc.message}"])
         except Exception as exc:  # noqa: BLE001 — best-effort export
@@ -402,15 +434,21 @@ def _collect_claims(user: dict[str, Any]) -> dict[str, Any]:
     return {"policies": {}}
 
 
-def _policy_fingerprint(claims: dict[str, Any]) -> str:
-    """Stable fingerprint of the RLS policies a render was performed under.
+def _policy_fingerprint(claims: dict[str, Any], org_id: str | None) -> str:
+    """Stable fingerprint of the organisation and RLS policies a render was
+    performed under.
 
-    Part of the thumbnail cache key so a cached render can never cross a policy
-    boundary. Empty policies fingerprint to a constant, so today's first-party
-    renders all share one cache entry per board — which is the intent.
+    Part of the thumbnail cache key so a cached render can never cross an
+    organisation or policy boundary. Within one organisation, empty policies
+    fingerprint to a constant, so first-party renders share one cache entry per
+    board — which is the intent.
     """
     policies = (claims or {}).get("policies") or {}
-    raw = json.dumps(policies, sort_keys=True, default=str).encode("utf-8")
+    raw = json.dumps(
+        {"org": str(org_id) if org_id else None, "policies": policies},
+        sort_keys=True,
+        default=str,
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -524,7 +562,7 @@ async def warm_board_thumbnails(
 
     # Warming happens as the saving user, so the stored objects carry that
     # caller's policy fingerprint — the same key material the read path uses.
-    policy_fp = _policy_fingerprint(claims)
+    policy_fp = _policy_fingerprint(claims, org_id)
     spec_hash = _spec_hash(spec_dict)
 
     try:
@@ -563,6 +601,9 @@ async def warm_board_thumbnails(
     # Drop superseded versions only once the new ones are safely written, so a
     # failed render never leaves the board with no stored thumbnail at all.
     if keep:
+        # A browser screenshot of this same version is not superseded by the
+        # render, and unlike the render it cannot be rebuilt here — keep it.
+        keep.add(thumbnail_store.shot_key(board_id, spec_hash, policy_fp))
         await asyncio.to_thread(thumbnail_store.prune_other_versions, board_id, keep)
     return stored
 
@@ -596,7 +637,6 @@ async def backfill_board_thumbnails(repo: Repo) -> int:
     # The same claims the read path renders under, so the keys checked here are
     # the keys the gallery will ask for.
     claims = _collect_claims({})
-    policy_fp = _policy_fingerprint(claims)
     warmed = 0
 
     async with get_pool().acquire() as conn:
@@ -606,6 +646,7 @@ async def backfill_board_thumbnails(repo: Repo) -> int:
             org_ids = [r["org_id"] for r in await conn.fetch("SELECT DISTINCT org_id FROM boards")]
             for org_id in org_ids:
                 org_id = str(org_id)
+                policy_fp = _policy_fingerprint(claims, org_id)
                 for board in await repo.list("boards", org_id):
                     board_id = str(board.get("id"))
                     try:
@@ -687,7 +728,7 @@ async def board_thumbnail_svg(
     # in the cache key, or a dark viewer gets served the light render.
     theme_key = "dark" if (theme or "").strip().lower() == "dark" else "light"
     cache_key = _spec_hash(spec_dict) + ":" + theme_key
-    policy_fp = _policy_fingerprint(claims)
+    policy_fp = _policy_fingerprint(claims, org_id)
 
     # Access is authorised BEFORE this lookup (_load_board is org-scoped and
     # 404s cross-org), and the key carries the policy fingerprint, so a hit can
@@ -778,11 +819,151 @@ async def board_thumbnail_svg(
 
 
 # ---------------------------------------------------------------------------
+# Browser-captured screenshots
+# ---------------------------------------------------------------------------
+#
+# The SVG above is a re-drawing of the board by a second renderer, and it drifts
+# from the live page (filter controls, table styling, fonts). A screenshot is
+# the live page itself: a writer's browser captures the board it has already
+# rendered and uploads it here, and the card prefers it over the render.
+#
+# Same isolation as the render: stored under the uploader's policy fingerprint
+# and the spec hash, so it is only served for the same version of the board to
+# viewers under the same policies. Raster only — an uploaded SVG could carry
+# script, and nothing here needs one.
+
+_SHOT_MAX_BYTES = 512 * 1024
+# In-process copy: the only store when object storage is off (local dev), and a
+# read-through cache when it is on. board_id -> (spec_hash, policy_fp, bytes).
+_SHOT_CACHE: dict[str, tuple[str, str, bytes]] = {}
+_SHOT_CACHE_MAX = 256
+
+
+def _shot_media_type(data: bytes) -> str | None:
+    """The image type of *data* by its magic bytes; None if not WebP/PNG."""
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    return None
+
+
+def _remember_shot(board_id: str, spec_hash: str, policy_fp: str, data: bytes) -> None:
+    if len(_SHOT_CACHE) >= _SHOT_CACHE_MAX and board_id not in _SHOT_CACHE:
+        _SHOT_CACHE.pop(next(iter(_SHOT_CACHE)))
+    _SHOT_CACHE[board_id] = (spec_hash, policy_fp, data)
+
+
+async def _find_shot(board_id: str, spec_hash: str, policy_fp: str) -> bytes | None:
+    cached = _SHOT_CACHE.get(board_id)
+    if cached and cached[0] == spec_hash and cached[1] == policy_fp:
+        return cached[2]
+    data = await asyncio.to_thread(thumbnail_store.load_shot, board_id, spec_hash, policy_fp)
+    if data and _shot_media_type(data):
+        _remember_shot(board_id, spec_hash, policy_fp, data)
+        return data
+    return None
+
+
+def _same_instant(a: Any, b: Any) -> bool:
+    """True when two timestamps (datetime or ISO string) are the same moment."""
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    def _parse(v: Any) -> datetime | None:
+        if isinstance(v, datetime):
+            d = v
+        else:
+            try:
+                d = datetime.fromisoformat(str(v).strip().replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+    pa, pb = _parse(a), _parse(b)
+    return pa is not None and pb is not None and pa == pb
+
+
+@router.put("/{board_id}/thumbnail", status_code=204, dependencies=[Depends(require_writer)])
+async def put_board_thumbnail(
+    board_id: str,
+    request: Request,
+    updated_at: str | None = None,
+    user: dict[str, Any] = Depends(current_user),
+    repo: Repo = Depends(get_repo),
+) -> Response:
+    """Store a screenshot of the board, captured by the caller's browser.
+
+    ``updated_at`` is the board version the browser rendered; if the board has
+    been saved since, the picture is of an older board and is refused (409)
+    rather than filed under the new version.
+    """
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > _SHOT_MAX_BYTES:
+        raise AppError("thumbnail_too_large", "Thumbnail is too large.", 413)
+    data = await request.body()
+    if len(data) > _SHOT_MAX_BYTES:
+        raise AppError("thumbnail_too_large", "Thumbnail is too large.", 413)
+    if _shot_media_type(data) is None:
+        raise AppError("thumbnail_invalid", "Thumbnail must be a WebP or PNG image.", 415)
+
+    board = await _load_board(board_id, str(user["id"]), repo, request)
+    if updated_at and board.get("updated_at") and not _same_instant(updated_at, board["updated_at"]):
+        raise AppError("thumbnail_stale", "The board has changed since this picture was taken.", 409)
+
+    org_id = await resolve_org_id(str(user["id"]), repo, request)
+    spec_dict = await resolve_board_spec(board, org_id, repo)
+    spec_hash = _spec_hash(spec_dict)
+    policy_fp = _policy_fingerprint(_collect_claims(user), org_id)
+
+    _remember_shot(board_id, spec_hash, policy_fp, data)
+    await asyncio.to_thread(thumbnail_store.save_shot, board_id, spec_hash, policy_fp, data)
+    return Response(status_code=204)
+
+
+@router.get("/{board_id}/thumbnail")
+async def board_thumbnail(
+    board_id: str,
+    request: Request,
+    theme: str | None = None,
+    cached_only: bool = False,
+    user: dict[str, Any] = Depends(current_user),
+    repo: Repo = Depends(get_repo),
+) -> Response:
+    """The board's card picture: its screenshot if one exists, else the render.
+
+    ``X-Nubi-Thumb-Kind`` says which (``shot`` / ``render``), so a browser that
+    could take a screenshot knows whether one is still needed.
+    """
+    board = await _load_board(board_id, str(user["id"]), repo, request)
+    org_id = await resolve_org_id(str(user["id"]), repo, request)
+    spec_dict = await resolve_board_spec(board, org_id, repo)
+    policy_fp = _policy_fingerprint(_collect_claims(user), org_id)
+
+    shot = await _find_shot(board_id, _spec_hash(spec_dict), policy_fp)
+    if shot:
+        return Response(
+            content=shot,
+            media_type=_shot_media_type(shot),
+            headers={
+                "Cache-Control": "private, max-age=300",
+                "X-Nubi-Thumb-Kind": "shot",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    response = await board_thumbnail_svg(
+        board_id, request, theme=theme, cached_only=cached_only, user=user, repo=repo,
+    )
+    response.headers["X-Nubi-Thumb-Kind"] = "render"
+    return response
+
+
+# ---------------------------------------------------------------------------
 # POST /boards/{id}/share
 # ---------------------------------------------------------------------------
 
 
-@router.post("/{board_id}/share")
+@router.post("/{board_id}/share", dependencies=[Depends(require_writer)])
 async def share_board(
     board_id: str,
     request: Request,

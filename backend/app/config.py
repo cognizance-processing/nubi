@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     # ── JWT ─────────────────────────────────────────────────────────────────
     JWT_SECRET: str
     JWT_ACCESS_TTL_MIN: int = 15  # access token lifetime in minutes
+    # Seconds a worker may reuse an auth answer (token not revoked, user row,
+    # org membership/role) across requests. Bounds how long a logout, member
+    # removal or role change made on ANOTHER worker can lag; the worker that
+    # made the change drops its own copy at once. 0 disables the cache.
+    AUTH_CACHE_TTL_SECONDS: float = 30.0
 
     @field_validator("JWT_SECRET")
     @classmethod
@@ -97,7 +102,9 @@ class Settings(BaseSettings):
     # The bootstrap admin account created by the DB reset/seed flow. Set these
     # in the root env file. Optional defaults so existing env still validates.
     SUPERUSER_EMAIL: str = "admin@nubi.dev"
-    SUPERUSER_PASSWORD: str = "nubi-admin-2026"
+    # No default: a known password on a privileged account is a standing
+    # credential. The seed script refuses to run without one.
+    SUPERUSER_PASSWORD: str = ""
     SUPERUSER_NAME: str = "Nubi Admin"
 
     # Comma-separated string in env (e.g. "http://a.com,http://b.com").
@@ -263,10 +270,11 @@ class Settings(BaseSettings):
 
     # ── Email alert channel ──────────────────────────────────────────────────
     # Optional.  Set ALERT_EMAIL_RECIPIENT to receive alert emails.
-    # Uses the NullSender (no real delivery) unless an SMTP/SES sender is wired.
+    # Sent through the outbound SMTP settings below (purpose "alert"); with no
+    # SMTP_HOST it falls back to the NullSender (no real delivery).
     ALERT_EMAIL_RECIPIENT: str = ""     # Address to send alert emails to
 
-    # ── Outbound SMTP (invoices + report emails) ─────────────────────────────
+    # ── Outbound SMTP (invoices, report emails, password resets) ─────────────
     # Optional.  When SMTP_HOST is set the billing module sends invoice PDFs via
     # SMTP; otherwise it falls back to the NullSender (no real delivery — useful
     # in tests / local dev / OSS builds with no mail server).
@@ -275,7 +283,12 @@ class Settings(BaseSettings):
     SMTP_USERNAME: str = ""             # SMTP auth username (e.g. "apikey" for SendGrid)
     SMTP_PASSWORD: str = ""             # SMTP auth password / API key
     SMTP_USE_TLS: bool = True           # STARTTLS on port 587
+    SMTP_TLS_VERIFY: bool = True        # verify the server certificate; false only for a self-signed relay
     SMTP_FROM: str = ""                 # From address; defaults to BILLING_EMAIL when empty
+    # Which kinds of email may really be sent, comma-separated: password_reset,
+    # report, invoice, org_invite, alert. Empty (the default) sends all of them; anything not
+    # listed gets the NullSender. "password_reset" sends reset links only.
+    EMAIL_ALLOWED_PURPOSES: str = ""
 
     # ── Business / billing entity (invoices + VAT) ───────────────────────────
     # These appear on generated invoice PDFs.  VAT is charged ONLY when
@@ -380,3 +393,24 @@ def get_settings() -> Settings:
     ``get_settings.cache_clear()`` in tests to reset.
     """
     return Settings()  # type: ignore[call-arg]
+
+
+def assert_production_secrets(settings: "Settings") -> None:
+    """Refuse to start a production deployment with a signing secret that is a
+    documented placeholder, a value from the public test suite, or obviously
+    not random.  Called once when the application is created.
+    """
+    if str(getattr(settings, "ENV", "")).lower() != "production":
+        return
+    secret = settings.JWT_SECRET
+    lowered = secret.lower()
+    markers = (
+        "replace-me", "replace_me", "changeme", "change-me", "change_me",
+        "your-secret", "your_secret", "example", "placeholder", "test-jwt-secret",
+        "secret-key", "dev-secret", "insecure",
+    )
+    if any(m in lowered for m in markers) or len(set(secret)) < 8:
+        raise RuntimeError(
+            "JWT_SECRET is a placeholder or not random. Generate one with: "
+            "python -c \"import secrets; print(secrets.token_hex(32))\""
+        )

@@ -109,6 +109,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.auth.deps import verified_identity
+from app.auth.roles import require_writer
 from app.auth.scopes import has_scope, SCOPE_AUTHOR_SQL
 from app.auth.verify import VerifiedIdentity
 from app.connectors import plan as planner_plan
@@ -412,11 +413,8 @@ def _build_demo_connector() -> DuckDBConnector:
     table (backward-compatible — existing tests and fixtures rely on
     ``SELECT * FROM demo`` returning 5 rows).
     """
-    import duckdb  # noqa: PLC0415
-
-    from app.connectors.duckdb_conn import harden_connection  # noqa: PLC0415
+    from app.connectors.duckdb_conn import connect_duckdb_datastore  # noqa: PLC0415
     from app.demo_bundle import (  # noqa: PLC0415
-        LOCAL_PARQUET_DIR,
         export_demo_parquet_local,
         local_parquet_datastore_config,
     )
@@ -425,28 +423,10 @@ def _build_demo_connector() -> DuckDBConnector:
     export_demo_parquet_local()
     cfg = local_parquet_datastore_config()
 
-    # Build a fresh :memory: DuckDB connection with the parquet-backed views.
-    mem_conn = duckdb.connect(database=":memory:")
-    view_sql: str = cfg.get("view_sql") or ""
-    for stmt in view_sql.split(";"):
-        stmt = stmt.strip()
-        if stmt:
-            try:
-                mem_conn.execute(stmt)
-            except Exception:  # noqa: BLE001 — skip malformed stmts
-                pass
-
-    # Harden AFTER the views are created (they need external access to read
-    # their backing parquet at CREATE VIEW time) but BEFORE any tenant SQL
-    # runs: this is the default connector for every user's Queries workspace,
-    # so without this it lets arbitrary authenticated users read host files
-    # via read_csv_auto('/etc/passwd') etc. Views are read lazily, so allow
-    # only the parquet export directory they point at.
-    harden_connection(
-        mem_conn,
-        disable_external_access=True,
-        allowed_directories=[str(LOCAL_PARQUET_DIR)],
-    )
+    # A fresh :memory: connection, hardened before the parquet-backed views
+    # are created: this is the default connector for every user's Queries
+    # workspace, so it must never reach beyond the parquet export directory.
+    mem_conn = connect_duckdb_datastore(cfg, None)
 
     # Legacy 5-row ``demo`` table — kept for backward compatibility with
     # existing tests and fixtures that query ``SELECT * FROM demo``.
@@ -650,6 +630,19 @@ async def _resolve_effective_datastore_id(
     return effective_datastore_id
 
 
+async def _datastore_row(repo, org_id: str, datastore_id: str) -> dict | None:
+    """The datastore row, fetched once per request.
+
+    Both the dialect resolution (``_resolve_target_dialect``) and the execute
+    path need it; without the memo every board query read the same row twice.
+    The row is handed out as a copy (see app/request_memo.py).
+    """
+    from app.connectors.resolve import get_datastore  # noqa: PLC0415
+
+    # Same memo key as every other datastore lookup in the request.
+    return await get_datastore(repo, org_id, datastore_id)
+
+
 async def _resolve_target_dialect(
     effective_datastore_id: str | None,
     identity: VerifiedIdentity,
@@ -673,7 +666,7 @@ async def _resolve_target_dialect(
         org_id, _ = await _resolve_caller_org(identity, get_repo(), request)
         if not org_id:
             return DEFAULT_DIALECT
-        ds = await get_repo().get("datastores", org_id, effective_datastore_id)
+        ds = await _datastore_row(get_repo(), org_id, effective_datastore_id)
         if ds is None:
             return DEFAULT_DIALECT
         cfg: dict = dict(ds.get("config") or {})
@@ -681,6 +674,85 @@ async def _resolve_target_dialect(
         return dialect_for(ctype)
     except Exception:  # noqa: BLE001 — fail-safe to the historical default.
         return DEFAULT_DIALECT
+
+
+async def token_board_refs(
+    identity: VerifiedIdentity, repo: Any, keys: tuple[str, ...]
+) -> set[str] | None:
+    """Ids (under any of *keys*) referenced by the boards an embed token is
+    bound to, or ``None`` when the token is not board-bound.
+
+    A malformed restriction, or a bound token without an org, raises 403.
+    Boards that do not exist in the token's org contribute nothing.
+    """
+    from app.auth.verify import embed_board_scope  # noqa: PLC0415
+    from app.errors import AppError as _AppError  # noqa: PLC0415
+
+    if identity.kind != "embed":
+        return None
+    refused = _AppError("forbidden", "This token is not valid for that request.", 403)
+    try:
+        allowed_boards = embed_board_scope(identity)
+    except ValueError:
+        raise refused from None
+    if allowed_boards is None:
+        return None
+    if not identity.org:
+        raise refused
+
+    def _collect(node: Any, found: set[str]) -> None:
+        if isinstance(node, dict):
+            for key in keys:
+                value = node.get(key)
+                if isinstance(value, str) and value:
+                    found.add(value)
+            for value in node.values():
+                _collect(value, found)
+        elif isinstance(node, list):
+            for item in node:
+                _collect(item, found)
+
+    used: set[str] = set()
+    for board_id in allowed_boards:
+        try:
+            board = await repo.get("boards", identity.org, board_id)
+        except Exception:  # noqa: BLE001
+            board = None
+        if board is not None:
+            _collect(board.get("config") or {}, used)
+    return used
+
+
+async def require_ref_in_token_boards(
+    identity: VerifiedIdentity,
+    refs: list[str | None],
+    repo: Any,
+    keys: tuple[str, ...],
+) -> None:
+    """Refuse (403) unless one of *refs* (the names one object goes by) is
+    referenced, under *keys*, by a board the embed token is bound to.
+    Unrestricted tokens are unaffected."""
+    from app.errors import AppError as _AppError  # noqa: PLC0415
+
+    used = await token_board_refs(identity, repo, keys)
+    if used is None:
+        return
+    if not any(ref and str(ref) in used for ref in refs):
+        raise _AppError("forbidden", "This token is not valid for that request.", 403)
+
+
+async def require_query_in_token_boards(
+    identity: VerifiedIdentity, query_id: str | None, repo: Any
+) -> None:
+    """Refuse (403) a query that is not used by a board the embed token is bound to.
+
+    Unrestricted tokens are unaffected.  A restricted token must name boards
+    that exist in its org, and the query must be one those boards reference
+    (as widget data or as a filter's options query).
+    """
+    await require_ref_in_token_boards(
+        identity, [query_id], repo, ("query_id", "options_query_id")
+    )
 
 
 async def _resolve_request_plan(
@@ -750,6 +822,8 @@ async def _resolve_request_plan(
                 f"This query requires scope: {registered.required_scope}",
                 403,
             )
+        # A token bound to specific boards runs only those boards' queries.
+        await require_query_in_token_boards(identity, body.query_id, get_repo())
         registered = await _apply_embed_env_pin(registered, body.query_id, identity)
         effective_sql = registered.sql
     else:
@@ -773,6 +847,21 @@ async def _resolve_request_plan(
                     "insufficient_scope",
                     "Token does not carry the required scope: author:sql — "
                     "raw SQL execution is not permitted without this scope.",
+                    403,
+                )
+            # A login session carries author:sql whatever the member's role,
+            # so the ROLE decides: read-only members run registered queries,
+            # not their own SQL.
+            from app.auth.roles import get_org_role, is_writer_role  # noqa: PLC0415
+
+            # (A caller with no organisation at all can only ever reach the
+            # shared, locked-down demo data — there is no role to check.)
+            if _allowlist_org_id and not is_writer_role(
+                await get_org_role(identity.user_id, _allowlist_org_id, get_repo())
+            ):
+                raise _AppError(
+                    "forbidden",
+                    "Running ad-hoc SQL needs write access to this workspace.",
                     403,
                 )
             registered = None
@@ -913,7 +1002,7 @@ async def _resolve_request_plan(
     if body.filters:
         from app.ai.grounding import build_catalog  # noqa: PLC0415
 
-        filter_table_columns = build_catalog()["tables"]
+        filter_table_columns = build_catalog(_allowlist_org_id)["tables"]
 
     # ── Plan (RLS predicates injected at the AST level) ──────────────────────
     # [LOW event-loop] planner_plan() is pure-Python (sqlglot parse + RLS AST
@@ -1210,7 +1299,7 @@ async def query(
         if org_id is None and _org_lookup_error is not None:
             raise _org_lookup_error
 
-        ds = await repo.get("datastores", org_id, effective_datastore_id)
+        ds = await _datastore_row(repo, org_id, effective_datastore_id)
         if ds is None:
             raise _AppError(
                 "datastore_not_found",
@@ -1233,34 +1322,9 @@ async def query(
             _secret = None
 
         if _secret:
-            # Merge decrypted credentials into the connector config based on
-            # connector type.  The non-secret fields (host, port, dbname, user,
-            # url, etc.) remain in cfg unchanged; we only inject secrets.
-            if ctype == "postgres":
-                # Build a full DSN from non-secret host/port/db/user + decrypted
-                # password.  If cfg already contains a 'dsn' key we leave it as-is
-                # because the secret store would have provided the full DSN there;
-                # otherwise we assemble one from the config parts.
-                if "dsn" not in cfg and "password" not in cfg:
-                    cfg["password"] = _secret.get("password", "")
-                elif "password" not in cfg:
-                    cfg["password"] = _secret.get("password", "")
-            elif ctype == "http_json":
-                # Inject token / bearer into headers (or other header fields).
-                _headers: dict = dict(cfg.get("headers") or {})
-                if "token" in _secret:
-                    _headers["Authorization"] = f"Bearer {_secret['token']}"
-                elif "api_key" in _secret:
-                    _headers["X-API-Key"] = _secret["api_key"]
-                cfg["headers"] = _headers
-            elif ctype == "bigquery":
-                if "service_account_json" in _secret:
-                    cfg["service_account_json"] = _secret["service_account_json"]
-            else:
-                # Generic fallback: merge all secret keys not already in cfg.
-                for k, v in _secret.items():
-                    if k not in cfg:
-                        cfg[k] = v
+            from app.connectors.resolve import merge_connector_secret  # noqa: PLC0415
+
+            merge_connector_secret(cfg, ctype, _secret)
 
         # ── (b) Network-mode resolution (M22-A / M22-B VPC bridge) ────────────
         # resolve_network() / resolve_network_async() inspect cfg["network_mode"]
@@ -1278,6 +1342,7 @@ async def query(
             effective_network as _effective_network,
             resolve_network as _resolve_network,
             resolve_network_async as _resolve_network_async,
+            apply_network_target as _apply_network_target,
         )
 
         # Propagate network_mode / bridge_id from the datastore row into cfg
@@ -1309,8 +1374,7 @@ async def query(
             _target = await _resolve_network_async(cfg, _bridge)
             # Substitute the connector's dial target with the local proxy
             # endpoint BEFORE the connector is built, so it dials the tunnel.
-            cfg["host"] = _target.host
-            cfg["port"] = _target.port
+            _apply_network_target(cfg, _target)
             _net_cleanup = _target.cleanup
         else:
             # bridge-without-bridge-row, ssh_tunnel, psc, cloudsql_proxy, or an
@@ -1326,62 +1390,17 @@ async def query(
         # Falls back to a fresh in-memory DB when no path is configured, which
         # preserves demo/fixture/conformance parity.
         if ctype == "duckdb":
-            _db_path = cfg.get("database") or cfg.get("path")
-            if _db_path and _db_path != ":memory:":
-                import duckdb
+            from app.connectors.duckdb_conn import connect_duckdb_datastore
 
-                _conn = duckdb.connect(database=_db_path, read_only=True)
-                # Defence-in-depth: a read-only file source has no need to
-                # touch the local FS / network at query time.
-                from app.connectors.duckdb_conn import harden_connection as _harden
-
-                _harden(_conn, disable_external_access=True)
-                connector = factory(_conn)
-            else:
-                import duckdb as _duckdb_mem
-
-                _mem_conn = _duckdb_mem.connect(database=":memory:")
-                # Execute view_sql if present (e.g. the local-parquet demo/sample
-                # datastore config registers ``CREATE VIEW <t> AS
-                # read_parquet('<local path>')`` — see
-                # app.demo_bundle.local_parquet_datastore_config).
-                _view_sql: str | None = cfg.get("view_sql")
-                if _view_sql:
-                    for _stmt in _view_sql.split(";"):
-                        _stmt = _stmt.strip()
-                        if not _stmt:
-                            continue
-                        try:
-                            _mem_conn.execute(_stmt)
-                        except Exception:  # noqa: BLE001
-                            pass
-                from app.connectors.duckdb_conn import harden_connection as _harden
-                from app.demo_bundle import LOCAL_PARQUET_DIR
-
-                # The only view_sql source for a ":memory:" duckdb datastore
-                # is the local-parquet demo/sample config, which points at
-                # LOCAL_PARQUET_DIR — allow-list just that directory rather
-                # than leaving external access (incl. local-file reads)
-                # wide open.
-                _harden(
-                    _mem_conn,
-                    disable_external_access=True,
-                    allowed_directories=[str(LOCAL_PARQUET_DIR)],
-                )
-                connector = factory(_mem_conn)
+            connector = factory(
+                await asyncio.to_thread(connect_duckdb_datastore, cfg, org_id)
+            )
         elif ctype == "postgres":
             # PostgresConnector takes a DSN string, not a raw config dict.
             # Assemble the DSN from the (now secret-enriched) config dict.
-            _dsn: str | None = cfg.get("dsn")
-            if _dsn is None:
-                _host = cfg.get("host", "localhost")
-                _port = cfg.get("port", 5432)
-                _dbname = cfg.get("dbname") or cfg.get("database") or "postgres"
-                _user = cfg.get("user") or cfg.get("username") or "postgres"
-                _password = cfg.get("password", "")
-                _dsn = (
-                    f"postgresql://{_user}:{_password}@{_host}:{_port}/{_dbname}"
-                )
+            from app.connectors.registry import postgres_dsn  # noqa: PLC0415
+
+            _dsn = postgres_dsn(cfg)
             connector = factory(_dsn)
         else:
             connector = factory(cfg)
@@ -1602,7 +1621,10 @@ async def query(
     # ── 6b. Log the query for pre-agg mining (best-effort; never breaks query) ─
     try:
         get_query_log().record(
-            _resolved.effective_sql, physical_plan.cache_key, byte_size=len(full_bytes)
+            _resolved.effective_sql,
+            physical_plan.cache_key,
+            byte_size=len(full_bytes),
+            org_id=org_id,
         )
     except Exception:
         pass
@@ -1918,11 +1940,11 @@ async def query_filterable_columns(
     # logging a DB error on every call.
     _ds = cfg.get("datastore_id")
     dialect = await _resolve_target_dialect(None if _ds == _DEMO_ID else _ds, identity, request)
-    table_columns = build_catalog()["tables"]
+    table_columns = build_catalog(org_id)["tables"]
     return {"columns": filterable_columns(sql, dialect=dialect, table_columns=table_columns)}
 
 
-@router.post("/queries/{query_id}/parameterize")
+@router.post("/queries/{query_id}/parameterize", dependencies=[Depends(require_writer)])
 async def parameterize_query(
     query_id: str,
     body: ParameterizeIn,
@@ -1989,7 +2011,7 @@ async def parameterize_query(
         )
 
     dialect = await _resolve_target_dialect(datastore_id, identity, request)
-    table_columns = build_catalog()["tables"]
+    table_columns = build_catalog(org_id)["tables"]
     result = parameterize_sql(
         original_sql,
         param=body.param,
@@ -2119,7 +2141,7 @@ class OptionsQueryIn(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-@router.post("/queries/options-query")
+@router.post("/queries/options-query", dependencies=[Depends(require_writer)])
 async def create_options_query(
     body: OptionsQueryIn,
     request: Request,
@@ -2370,7 +2392,7 @@ async def _finish_parameterize(
     """Efficacy probe + optional persist for :func:`parameterize_query`."""
     from app.ai.grounding import build_catalog  # noqa: PLC0415
 
-    table_columns = build_catalog()["tables"]
+    table_columns = build_catalog(org_id)["tables"]
 
     # Does the filter actually bite? A no-op filter is not a failure (the
     # column may be constant in the current data) but the author should know.
@@ -2465,6 +2487,35 @@ async def _finish_parameterize(
 # ---------------------------------------------------------------------------
 
 
+def _registry_entry(rq: Any, identity: VerifiedIdentity) -> dict:
+    """Public shape of one registry entry.
+
+    Embed identities run queries by id and never need the SQL text, so it is
+    left out for them — the canonical SQL stays server-side.
+    """
+    entry: dict = {
+        "id": rq.id,
+        "name": rq.name,
+        "sql": rq.sql,
+        "metric": rq.metric,
+        "required_scope": rq.required_scope,
+        "datastore_id": rq.datastore_id,
+        "params": [
+            {
+                "name": p.name,
+                "type": p.type,
+                "default": p.default,
+                "required": p.required,
+                "options_query_id": p.options_query_id,
+            }
+            for p in rq.params
+        ],
+    }
+    if identity.kind == "embed":
+        entry.pop("sql")
+    return entry
+
+
 async def _visible_registry_row_ids(
     request: Request, identity: VerifiedIdentity
 ) -> set[str] | None:
@@ -2488,7 +2539,8 @@ async def _visible_registry_row_ids(
             if identity.org:
                 rows = await repo.list("queries", identity.org)
                 return {str(r["id"]) for r in rows}
-            return None
+            # An embed identity bound to no org sees no persisted queries.
+            return set()
         from app.routes._org import (  # noqa: PLC0415
             resolve_org_id as _resolve_org_id,
             resolve_project_filter as _resolve_project_filter,
@@ -2706,29 +2758,7 @@ async def list_query_registry(
     if row_ids is not None:
         entries = [rq for rq in entries if rq.system or rq.id in row_ids]
 
-    queries = []
-    for rq in entries:
-        queries.append(
-            {
-                "id": rq.id,
-                "name": rq.name,
-                "sql": rq.sql,
-                "metric": rq.metric,
-                "required_scope": rq.required_scope,
-                "datastore_id": rq.datastore_id,
-                "params": [
-                    {
-                        "name": p.name,
-                        "type": p.type,
-                        "default": p.default,
-                        "required": p.required,
-                        "options_query_id": p.options_query_id,
-                    }
-                    for p in rq.params
-                ],
-            }
-        )
-    return {"queries": queries}
+    return {"queries": [_registry_entry(rq, identity) for rq in entries]}
 
 
 @router.get("/query/registry/{query_id}")
@@ -2791,24 +2821,7 @@ async def get_registered_query(
             404,
         )
 
-    return {
-        "id": rq.id,
-        "name": rq.name,
-        "sql": rq.sql,
-        "metric": rq.metric,
-        "required_scope": rq.required_scope,
-        "datastore_id": rq.datastore_id,
-        "params": [
-            {
-                "name": p.name,
-                "type": p.type,
-                "default": p.default,
-                "required": p.required,
-                "options_query_id": p.options_query_id,
-            }
-            for p in rq.params
-        ],
-    }
+    return _registry_entry(rq, identity)
 
 
 @router.get("/query/registry/{query_id}/widgets")
@@ -2937,7 +2950,7 @@ class RegisterQueryIn(BaseModel):
     metric: dict | None = None
 
 
-@router.post("/query/registry", status_code=201)
+@router.post("/query/registry", status_code=201, dependencies=[Depends(require_writer)])
 async def register_query(
     body: RegisterQueryIn,
     request: Request,
@@ -3165,16 +3178,21 @@ async def register_query(
 
     # Register in the in-memory singleton (immediately runnable).
     registry = get_query_registry()
-    rq = registry.register(
-        id=query_id,
-        sql=body.sql,
-        name=body.name,
-        required_scope=body.required_scope,
-        params=param_objs,
-        datastore_id=datastore_id,
-        metric=config.get("metric"),
-        owner_org_id=org_id,
-    )
+    try:
+        rq = registry.register(
+            id=query_id,
+            sql=body.sql,
+            name=body.name,
+            required_scope=body.required_scope,
+            params=param_objs,
+            datastore_id=datastore_id,
+            metric=config.get("metric"),
+            owner_org_id=org_id,
+        )
+    except ValueError as _exc:
+        from app.errors import AppError as _AppError  # noqa: PLC0415
+
+        raise _AppError("query_id_conflict", "That query id is already in use.", 409) from _exc
 
     return {
         "id": rq.id,

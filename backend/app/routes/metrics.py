@@ -50,6 +50,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.auth.deps import verified_identity
+from app.auth.roles import require_writer
 from app.auth.scopes import has_scope, SCOPE_AUTHOR_METRIC
 from app.auth.verify import VerifiedIdentity
 from app.connectors import plan as planner_plan
@@ -151,6 +152,20 @@ async def _caller_org(identity: VerifiedIdentity, request: Request) -> str | Non
         return None
 
 
+async def _require_metric_on_token_boards(
+    identity: VerifiedIdentity, metric_id: str, metric: MetricDefinition
+) -> None:
+    """A board-bound embed token may only read metrics its boards display."""
+    from app.routes.query import require_ref_in_token_boards  # noqa: PLC0415
+
+    await require_ref_in_token_boards(
+        identity,
+        [metric_id, getattr(metric, "id", None), getattr(metric, "slug", None)],
+        get_repo(),
+        ("metric_id",),
+    )
+
+
 async def _resolve_metric(
     metric_id: str, org_id: str | None = None
 ) -> MetricDefinition:
@@ -175,8 +190,10 @@ async def _resolve_metric(
     (same 404 either way — no cross-org existence leak).
     """
     registry = get_metric_registry()
-    metric = registry.get(metric_id)
-    if metric is not None and org_id is not None:
+    metric = registry.get(metric_id, org_id)
+    # A registration under the org's own key is that org's metric; only a hit
+    # on a SHARED (org-less) entry still needs proving.
+    if metric is not None and org_id is not None and registry.owned(metric_id, org_id) is None:
         from app.metrics.registry import metric_belongs_to_org  # noqa: PLC0415
 
         if not await metric_belongs_to_org(metric_id, org_id):
@@ -512,7 +529,7 @@ async def list_metrics(
     _require_read_scope(identity)
 
     registry = get_metric_registry()
-    metrics = registry.all()
+    metrics = registry.for_org(await _caller_org(identity, request))
 
     # ── Org scoping (best-effort) ────────────────────────────────────────────
     # Metrics are query-backed: the visible set is the slugs exposed by this
@@ -533,6 +550,17 @@ async def list_metrics(
         metrics = await metrics_visible_to_org(list(metrics), org_id, project_id)
     except Exception:  # noqa: BLE001 — scoping unavailable → unfiltered list.
         pass
+
+    # A board-bound embed token lists only the metrics its boards display.
+    from app.routes.query import token_board_refs  # noqa: PLC0415
+
+    on_boards = await token_board_refs(identity, get_repo(), ("metric_id",))
+    if on_boards is not None:
+        metrics = [
+            m
+            for m in metrics
+            if {str(getattr(m, "id", "")), str(getattr(m, "slug", ""))} & on_boards
+        ]
 
     return {"metrics": [_metric_summary(m) for m in metrics]}
 
@@ -567,6 +595,7 @@ async def get_metric(
     _require_read_scope(identity)
     org_id = await _caller_org(identity, request)
     metric = await _resolve_metric(metric_id, org_id)
+    await _require_metric_on_token_boards(identity, metric_id, metric)
     return metric.to_dict()
 
 
@@ -575,7 +604,7 @@ async def get_metric(
 # ---------------------------------------------------------------------------
 
 
-@api_router.post("/metrics", status_code=201)
+@api_router.post("/metrics", status_code=201, dependencies=[Depends(require_writer)])
 async def create_metric(
     body: MetricIn,
     request: Request,
@@ -605,11 +634,11 @@ async def create_metric(
     if canonical_id != metric.id:
         metric = MetricDefinition.from_dict({**metric.to_dict(), "id": canonical_id})
 
-    get_metric_registry().register(metric)
+    _capture_org = await _caller_org(identity, request)
+    get_metric_registry().register(metric, _capture_org)
 
     # Snapshot version 1 for this new metric (store the *resolved* org so the
     # org-scoped version reads match — identity.org is None for first-party).
-    _capture_org = await _caller_org(identity, request)
     await _capture_metric_version(canonical_id, identity, _capture_org, metric.to_dict())
 
     return metric.to_dict()
@@ -620,7 +649,7 @@ async def create_metric(
 # ---------------------------------------------------------------------------
 
 
-@api_router.put("/metrics/{metric_id}")
+@api_router.put("/metrics/{metric_id}", dependencies=[Depends(require_writer)])
 async def update_metric(
     metric_id: str,
     body: MetricIn,
@@ -637,8 +666,12 @@ async def update_metric(
     # _persist_metric's get_user_org → INSERT/UPDATE on this org's rows).
     if not str(data.get("name") or "").strip():
         org_id = await _caller_org(identity, request)
-        existing = get_metric_registry().get(metric_id)
-        if existing is not None and org_id is not None:
+        existing = get_metric_registry().get(metric_id, org_id)
+        if (
+            existing is not None
+            and org_id is not None
+            and get_metric_registry().owned(metric_id, org_id) is None
+        ):
             from app.metrics.registry import metric_belongs_to_org  # noqa: PLC0415
 
             if not await metric_belongs_to_org(metric_id, org_id):
@@ -654,10 +687,10 @@ async def update_metric(
         raise AppError(exc.code, exc.message, 400) from exc
 
     await _persist_metric(metric, identity, request)
-    get_metric_registry().register(metric)
+    _capture_org = await _caller_org(identity, request)
+    get_metric_registry().register(metric, _capture_org)
 
     # Snapshot the updated spec as a new version (resolved org — see create_metric).
-    _capture_org = await _caller_org(identity, request)
     await _capture_metric_version(metric_id, identity, _capture_org, metric.to_dict())
 
     return metric.to_dict()
@@ -668,7 +701,7 @@ async def update_metric(
 # ---------------------------------------------------------------------------
 
 
-@api_router.delete("/metrics/{metric_id}")
+@api_router.delete("/metrics/{metric_id}", dependencies=[Depends(require_writer)])
 async def delete_metric(
     metric_id: str,
     request: Request,
@@ -692,7 +725,7 @@ async def delete_metric(
     org_id = await _caller_org(identity, request)
     await _resolve_metric(metric_id, org_id)
 
-    get_metric_registry().unregister(metric_id)
+    get_metric_registry().unregister(metric_id, org_id)
     try:
         from app.db import execute  # noqa: PLC0415
 
@@ -1039,6 +1072,7 @@ async def query_metric(
     _require_read_scope(identity)
     org_id = await _caller_org(identity, request)
     metric = await _resolve_metric(metric_id, org_id)
+    await _require_metric_on_token_boards(identity, metric_id, metric)
 
     payload = dict(body or {})
     payload["metric_id"] = metric_id
@@ -1246,7 +1280,7 @@ async def get_metric_version(
 # ---------------------------------------------------------------------------
 
 
-@api_router.post("/metrics/{metric_id}/revert/{version_num}", status_code=200)
+@api_router.post("/metrics/{metric_id}/revert/{version_num}", status_code=200, dependencies=[Depends(require_writer)])
 async def revert_metric_to_version(
     metric_id: str,
     version_num: int,
@@ -1306,7 +1340,7 @@ async def revert_metric_to_version(
 
     # Re-persist + re-register (mirrors update_metric).
     await _persist_metric(metric, identity, request)
-    get_metric_registry().register(metric)
+    get_metric_registry().register(metric, await _caller_org(identity, request))
 
     # Record the revert as a new version entry so it appears in the audit trail
     # (org_id resolved above at the top of this handler).

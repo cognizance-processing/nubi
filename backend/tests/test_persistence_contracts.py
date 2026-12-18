@@ -48,8 +48,10 @@ def _model_fields(tp: Any) -> set[str] | None:
 
 def _write_routes(app) -> list[tuple[APIRoute, type[BaseModel]]]:
     out = []
-    for r in app.routes:
-        if not isinstance(r, APIRoute) or not (r.methods & {"PUT", "PATCH"}) or r.body_field is None:
+    from tests.security.conftest_helpers import iter_route_objects
+
+    for r in iter_route_objects(app):
+        if not (r.methods & {"PUT", "PATCH"}) or r.body_field is None:
             continue
         body = r.body_field.field_info.annotation
         if isinstance(body, type) and issubclass(body, BaseModel):
@@ -66,7 +68,9 @@ async def test_every_writable_field_is_declared_on_the_typed_read_models(app):
     Untyped (``dict``) responses can't be checked statically — the live round-trip
     covers those.
     """
-    gets = {r.path: r for r in app.routes if isinstance(r, APIRoute) and "GET" in r.methods}
+    from tests.security.conftest_helpers import iter_route_objects
+
+    gets = {r.path: r for r in iter_route_objects(app) if "GET" in r.methods}
     checked = 0
     problems: list[str] = []
     for route, body in _write_routes(app):
@@ -186,6 +190,13 @@ async def test_uploaded_image_url_is_servable(client, fake_db, monkeypatch, tmp_
         "id": uid, "email": "img@example.com", "name": "I", "avatar_url": None,
         "email_verified": True, "created_at": "2024-01-01T00:00:00+00:00",
     }
+    # Uploading needs a writer in an org.
+    from app.repos.memory import InMemoryRepo  # noqa: PLC0415
+    from app.repos.provider import set_repo  # noqa: PLC0415
+
+    _repo = InMemoryRepo()
+    _repo.seed_org_member(str(uuid.uuid4()), uid, "owner")
+    set_repo(_repo)
     resp = await client.post(
         "/api/v1/images",
         files={"file": ("p.png", _PNG_1PX, "image/png")},
