@@ -31,10 +31,11 @@
  * clicking Home clears every tracked variable and empties the trail.
  *
  * trailMode 'hierarchical': each tracked variable owns one level, at its index
- * in `variables`. A change at a level replaces that crumb and drops the ones
- * below; clearing it drops that crumb and the ones below. With
- * `clearDownstream` the variables below are also set to null; without it they
- * keep their values and their crumbs are rebuilt from them.
+ * in `variables`, and the trail is rebuilt from the live values on every
+ * change (and on first paint): one crumb per set level. With `clearDownstream`
+ * a change at a level also sets the variables below it to null — except ones
+ * written in the same tick. Clicking a crumb restores its level's snapshot and
+ * rebuilds the full trail from it.
  *
  * trailDisplay 'current' renders only the deepest crumb (Home and context
  * chips still show); 'full' renders the newest `maxSteps`. Trail logic lives in
@@ -65,12 +66,12 @@ import { runArrowQueryById } from '../../lib/wasmRuntime.js'
 import { isEmptyValue } from '../legacyWidgetText.js'
 import {
   appendModeUpdate,
-  buildSnapshot,
   displayedSteps,
-  downstreamToClear,
   findHierarchicalChange,
   hierarchicalTrail,
   normalizeStepsByVariableOrder,
+  restoreHierarchicalStep,
+  settleHierarchical,
 } from '../breadcrumbTrail.js'
 import { resolveTextColors } from '../textColors.js'
 import EmptyState from '../../components/ui/EmptyState.jsx'
@@ -197,19 +198,24 @@ export default function BreadcrumbWidget({ widget, editMode = false }) {
     if (editMode || tracked.length === 0) return
     const prev = lastSnapshot.current
     lastSnapshot.current = snapshot
-    if (prev === null) return // first render establishes the baseline, it isn't a drill
+    if (prev === null) {
+      // First render establishes the baseline, it isn't a drill. A
+      // hierarchical trail mirrors live filters, so URL/default values get
+      // their crumbs on first paint; an append trail starts at Home.
+      if (hierarchical) setSteps(hierarchicalTrail(tracked, snapshot, labels, clearDownstream))
+      return
+    }
 
     if (hierarchical) {
       // Outermost changed level wins (drill order = `variables` order).
       const index = findHierarchicalChange(prev, snapshot, tracked)
       if (index < 0) return
-      setSteps(cur => hierarchicalTrail(cur, index, tracked, snapshot, labels, clearDownstream))
-      if (clearDownstream) {
-        // Agree with the post-clear state first, so the null writes below
-        // don't read as a second change on the next run.
-        lastSnapshot.current = buildSnapshot(tracked, snapshot, index, true)
-        for (const name of downstreamToClear(tracked, snapshot, index)) setVariable(name, null)
-      }
+      const settled = settleHierarchical(tracked, prev, snapshot, index, clearDownstream)
+      setSteps(hierarchicalTrail(tracked, settled.values, labels, clearDownstream))
+      // Agree with the post-clear state first, so the null writes below
+      // don't read as a second change on the next run.
+      lastSnapshot.current = settled.values
+      for (const name of settled.cleared) setVariable(name, null)
       return
     }
 
@@ -248,6 +254,15 @@ export default function BreadcrumbWidget({ widget, editMode = false }) {
   const goToStep = (index) => {
     const target = activeSteps[index]
     if (!target) return
+    if (hierarchical) {
+      // Same materialization as a forward update — never a bare truncate.
+      const level = tracked.indexOf(target.name)
+      const restored = restoreHierarchicalStep(level, tracked, snapshot, labels, clearDownstream)
+      for (const name of tracked) setVariable(name, restored.values[name])
+      setSteps(restored.steps)
+      lastSnapshot.current = restored.values
+      return
+    }
     for (const name of tracked) setVariable(name, target.snapshot[name] ?? null)
     setSteps(activeSteps.slice(0, index + 1))
     lastSnapshot.current = target.snapshot
