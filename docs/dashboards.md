@@ -274,16 +274,16 @@ A filter widget writes to a **dashboard variable**; data widgets bound to that v
 - **Drill path** — the variables to track, outermost first (e.g. `region`, `store`, `sku`). Add filters first; the breadcrumb only follows existing variables.
 - **Trail mode** — how crumbs are added:
   - **Append every change** (default) — a timeline. Each filter change adds a crumb holding the values of every tracked variable at that moment; clicking it restores them all and drops later crumbs. Use it when viewers move around freely rather than down a fixed ladder.
-  - **Hierarchical (one per level)** — one crumb per variable, in drill path order. Changing a level replaces its crumb and the ones below. Use it when the variables form a real hierarchy.
+  - **Hierarchical (one per level)** — one crumb per variable that has a value, in drill path order, always matching the current filters (a level left empty is skipped, and the levels below it still show). Filters already set when the board opens show their crumbs straight away. Use it when the variables form a real hierarchy.
 - **Clear downstream filters** (hierarchical only) — when a level changes, reset the variables below it. **Turn this on for hierarchical boards** unless you want lower filters to stay set as the viewer moves between levels. It has no effect in append mode.
-- **Context chips** (optional) — pick a query and columns to show fixed scope chips between Home and the drill path. Values come from the query's first row; chips aren't clickable and aren't part of the drill path.
+- **Context chips** (optional) — pick a query and columns to show fixed scope chips between Home and the drill path. Values come from the query's first row; chips aren't clickable and aren't part of the drill path. Picking a query connects its parameters to board filters with the same name.
 - **Display** — Home label, separator, **Full trail** or **Current selection only**, max steps (append only), chip style.
 
 > _Example:_ drill path Region → Store → SKU in hierarchical mode. A viewer drills to West › Store 42 › SKU A-100, then switches Region to East. With **Clear downstream filters** on, Store and SKU reset and the trail reads `All › Region: East`. With it off, Store 42 and SKU A-100 keep filtering (often to no rows), and their crumbs reappear under East.
 
-Clicking a crumb restores the filter values saved with it. With **Clear downstream filters** off, a crumb saves whatever lower filters were set when it was created — so in the example above, clicking back to `Region: East` brings Store 42 and SKU A-100 back too.
+Clicking a crumb restores the filters for its level and rebuilds the whole trail from them. With **Clear downstream filters** on, the filters below that level are reset and their crumbs drop off. With it off, lower filters are left as they are, so in the example above clicking `Region: East` keeps Store 42 and SKU A-100 and their crumbs.
 
-The trail resets on reload; a drill path describes one viewing session.
+The trail resets on reload; a drill path describes one viewing session. In hierarchical mode the trail then rebuilds from whatever filters the board opens with.
 
 ---
 
