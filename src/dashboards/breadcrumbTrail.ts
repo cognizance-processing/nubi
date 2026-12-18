@@ -9,6 +9,16 @@
  * hierarchical mode each tracked variable owns one level of the trail, at its
  * index in that list.
  *
+ * Hierarchical invariants (enforced here, relied on by the widget):
+ *  1. Coverage — every tracked level with a non-empty live value has a crumb,
+ *     gaps included ('current' display is a render-only slice of that).
+ *  2. Agreement — a level's crumb snapshot is always
+ *     buildSnapshot(tracked, values, level, clearDownstream) of the live values.
+ *  3. One materialization — forward updates, first paint and crumb clicks all
+ *     rebuild the trail with hierarchicalTrail(); nothing truncates steps.
+ *  4. Stale-only clear — clearDownstream nulls only levels below the change
+ *     that did not change in the same tick (a drilldown may set several).
+ *
  * Future importer (not implemented): legacy BasicBreadcrumb settings map as
  *   hierarchicalTrail      → trailMode: 'hierarchical'
  *   resetDownstreamFilters → clearDownstream
@@ -116,70 +126,87 @@ export function findHierarchicalChange(
   return tracked.findIndex((name) => !sameValue(prev[name], snapshot[name]));
 }
 
-/** Tracked variables below `index` that currently hold a value (to be set to null). */
+/**
+ * Tracked variables below `index` to set to null after a change at `index`:
+ * set now and unchanged from `prev`. A variable written in the same tick as
+ * the upstream change (a chart drilldown setting region + store) is kept.
+ */
 export function downstreamToClear(
   tracked: string[],
+  prev: Values,
   values: Values,
   index: number,
 ): string[] {
-  return tracked.slice(index + 1).filter((name) => !isEmptyValue(values[name]));
+  return tracked
+    .slice(index + 1)
+    .filter(
+      (name) => !isEmptyValue(values[name]) && sameValue(prev[name], values[name]),
+    );
 }
 
 /**
- * Re-add crumbs below `fromIndex` from live values, stopping at the first
- * unset level — used when downstream values are kept rather than cleared.
+ * Live values after a hierarchical change at `index`: with `clearDownstream`,
+ * the stale downstream variables (see downstreamToClear) become null. Returns
+ * the settled values and the names the caller must write null to.
  */
-function appendDownstreamSteps(
-  trail: TrailStep[],
-  fromIndex: number,
+export function settleHierarchical(
   tracked: string[],
+  prev: Values,
   values: Values,
-  labels: Labels,
-): TrailStep[] {
-  const out = [...trail];
-  for (let i = fromIndex + 1; i < tracked.length; i++) {
-    const name = tracked[i];
-    if (isEmptyValue(values[name])) break;
-    out.push({
-      name,
-      label: stepLabel(name, values[name], labels),
-      snapshot: buildSnapshot(tracked, values, i, false),
-    });
-  }
-  return out;
+  index: number,
+  clearDownstream: boolean,
+): { values: Values; cleared: string[] } {
+  const cleared = clearDownstream
+    ? downstreamToClear(tracked, prev, values, index)
+    : [];
+  const out: Values = {};
+  for (const name of tracked)
+    out[name] = cleared.includes(name) ? null : (values[name] ?? null);
+  return { values: out, cleared };
 }
 
 /**
- * Hierarchical update for a change at drill level `index`:
- *  - new value  → replace that level, drop the levels below it;
- *  - cleared    → drop that level and the levels below it.
- * With `clearDownstream` off, levels below whose variables still hold a value
- * are rebuilt from those live values.
+ * The hierarchical trail for the given live values: one crumb per tracked
+ * level that holds a value, in drill order (gaps allowed). Each crumb's
+ * snapshot is buildSnapshot at its level, so the trail always agrees with the
+ * filters it was built from.
  */
 export function hierarchicalTrail(
-  steps: TrailStep[],
-  index: number,
   tracked: string[],
   values: Values,
   labels: Labels,
   clearDownstream: boolean,
 ): TrailStep[] {
-  const name = tracked[index];
-  if (name === undefined) return normalizeStepsByVariableOrder(steps, tracked);
-  const head = normalizeStepsByVariableOrder(steps, tracked).filter(
-    (step) => tracked.indexOf(step.name) < index,
-  );
-  const value = values[name];
-  if (!isEmptyValue(value)) {
-    head.push({
+  const out: TrailStep[] = [];
+  tracked.forEach((name, i) => {
+    if (isEmptyValue(values[name])) return;
+    out.push({
       name,
-      label: stepLabel(name, value, labels),
-      snapshot: buildSnapshot(tracked, values, index, clearDownstream),
+      label: stepLabel(name, values[name], labels),
+      snapshot: buildSnapshot(tracked, values, i, clearDownstream),
     });
-  }
-  return clearDownstream
-    ? head
-    : appendDownstreamSteps(head, index, tracked, values, labels);
+  });
+  return out;
+}
+
+/**
+ * Clicking the crumb at drill level `level`: the values to write (that level's
+ * snapshot of the live values) and the full trail rebuilt from them. With
+ * clearDownstream off this keeps every set level — the click resyncs, it
+ * doesn't truncate or null anything.
+ */
+export function restoreHierarchicalStep(
+  level: number,
+  tracked: string[],
+  values: Values,
+  labels: Labels,
+  clearDownstream: boolean,
+): { values: Values; steps: TrailStep[] } {
+  const restored = buildSnapshot(tracked, values, level, clearDownstream);
+  return {
+    values: restored,
+    steps: hierarchicalTrail(tracked, restored, labels, clearDownstream),
+  };
 }
 
 /**

@@ -1,6 +1,7 @@
 /**
  * breadcrumbTrail.test.ts — pure trail logic behind BreadcrumbWidget:
- * append (default), hierarchical replace/trim, clear-downstream on/off and
+ * append (default), hierarchical materialization, stale-only clear-downstream,
+ * crumb restore and
  * full/current display. Rendering is not covered here.
  *
  * Run (Windows-safe): node --import tsx --test "src/dashboards/breadcrumbTrail.test.ts"
@@ -17,6 +18,8 @@ import {
   findHierarchicalChange,
   hierarchicalTrail,
   normalizeStepsByVariableOrder,
+  restoreHierarchicalStep,
+  settleHierarchical,
   stepLabel,
 } from "./breadcrumbTrail.js";
 
@@ -161,14 +164,10 @@ describe("findHierarchicalChange", () => {
   });
 });
 
-describe("hierarchicalTrail", () => {
-  const r = step("region", "region: West");
-  const s = step("store", "store: 42");
-  const k = step("sku", "sku: A");
-
-  test("adds a level for a fresh drill", () => {
+describe("hierarchicalTrail (materialized from live values)", () => {
+  test("one crumb per set level, in drill order", () => {
     const values = { region: "West", store: "42", sku: null };
-    const next = hierarchicalTrail([r], 1, TRACKED, values, {}, true);
+    const next = hierarchicalTrail(TRACKED, values, {}, true);
     assert.deepEqual(
       next.map((x) => x.label),
       ["region: West", "store: 42"],
@@ -180,88 +179,145 @@ describe("hierarchicalTrail", () => {
     });
   });
 
-  test("upstream change replaces that level and trims below (clearDownstream on)", () => {
-    const values = { region: "East", store: "42", sku: "A" };
-    const next = hierarchicalTrail([r, s, k], 0, TRACKED, values, {}, true);
+  test("snapshots agree with buildSnapshot at each level", () => {
+    const values = { region: "West", store: "42", sku: "A" };
+    for (const clear of [true, false]) {
+      const next = hierarchicalTrail(TRACKED, values, {}, clear);
+      next.forEach((s, i) =>
+        assert.deepEqual(s.snapshot, buildSnapshot(TRACKED, values, i, clear)),
+      );
+    }
+  });
+
+  test("gap levels are skipped, later set levels still get a crumb", () => {
+    const values = { region: "East", store: null, sku: "A" };
+    const next = hierarchicalTrail(TRACKED, values, {}, false);
     assert.deepEqual(
       next.map((x) => x.label),
+      ["region: East", "sku: A"],
+    );
+  });
+
+  test("filter preset on load: upstream crumb present (finding 2)", () => {
+    // First paint seeds from live values; a later store pick rebuilds the
+    // same way, so region is never lost.
+    assert.deepEqual(
+      hierarchicalTrail(TRACKED, { region: "West" }, {}, false).map((x) => x.label),
+      ["region: West"],
+    );
+    assert.deepEqual(
+      hierarchicalTrail(TRACKED, { region: "West", store: "42" }, {}, false).map(
+        (x) => x.label,
+      ),
+      ["region: West", "store: 42"],
+    );
+  });
+
+  test("uses authored labels and ignores untracked values", () => {
+    const next = hierarchicalTrail(
+      TRACKED,
+      { region: "West", other: "x" },
+      { region: "Region" },
+      false,
+    );
+    assert.deepEqual(
+      next.map((x) => x.label),
+      ["Region: West"],
+    );
+  });
+
+  test("nothing set → empty trail", () => {
+    assert.deepEqual(hierarchicalTrail(TRACKED, {}, {}, true), []);
+  });
+});
+
+describe("downstreamToClear", () => {
+  test("lists set, unchanged variables below the index", () => {
+    const prev = { region: "W", store: null, sku: "A" };
+    assert.deepEqual(
+      downstreamToClear(TRACKED, prev, { ...prev, region: "E" }, 0),
+      ["sku"],
+    );
+    const all = { region: "W", store: "1", sku: "A" };
+    assert.deepEqual(downstreamToClear(TRACKED, all, all, 2), []);
+  });
+
+  test("keeps downstream written in the same tick (finding 3)", () => {
+    const prev = { region: null, store: null, sku: "A" };
+    const values = { region: "East", store: "7", sku: "A" };
+    assert.deepEqual(downstreamToClear(TRACKED, prev, values, 0), ["sku"]);
+  });
+});
+
+describe("settleHierarchical", () => {
+  test("clearDownstream on: upstream-only change clears every set level below", () => {
+    const prev = { region: "West", store: "42", sku: "A" };
+    const values = { region: "East", store: "42", sku: "A" };
+    const settled = settleHierarchical(TRACKED, prev, values, 0, true);
+    assert.deepEqual(settled.cleared, ["store", "sku"]);
+    assert.deepEqual(settled.values, { region: "East", store: null, sku: null });
+    assert.deepEqual(
+      hierarchicalTrail(TRACKED, settled.values, {}, true).map((x) => x.label),
       ["region: East"],
     );
-    assert.deepEqual(next[0].snapshot, {
-      region: "East",
-      store: null,
-      sku: null,
-    });
   });
 
-  test("at most one step per variable", () => {
-    const values = { region: "West", store: "7", sku: null };
-    const next = hierarchicalTrail([r, s], 1, TRACKED, values, {}, true);
+  test("clearDownstream on: batch region + store keeps both (finding 3)", () => {
+    const prev = { region: null, store: null, sku: null };
+    const values = { region: "East", store: "7", sku: null };
+    const settled = settleHierarchical(TRACKED, prev, values, 0, true);
+    assert.deepEqual(settled.cleared, []);
+    assert.deepEqual(settled.values, values);
     assert.deepEqual(
-      next.map((x) => x.name),
-      ["region", "store"],
+      hierarchicalTrail(TRACKED, settled.values, {}, true).map((x) => x.label),
+      ["region: East", "store: 7"],
     );
-    assert.equal(next[1].label, "store: 7");
   });
 
-  test("clearDownstream off: downstream crumbs rebuilt from live values", () => {
+  test("clearing a level clears stale levels below it (clearDownstream on)", () => {
+    const prev = { region: "West", store: "42", sku: "A" };
+    const values = { region: "West", store: null, sku: "A" };
+    const settled = settleHierarchical(TRACKED, prev, values, 1, true);
+    assert.deepEqual(settled.cleared, ["sku"]);
+    assert.deepEqual(
+      hierarchicalTrail(TRACKED, settled.values, {}, true).map((x) => x.label),
+      ["region: West"],
+    );
+  });
+
+  test("clearDownstream off: nothing cleared, downstream crumbs rebuilt", () => {
+    const prev = { region: "West", store: "42", sku: "A" };
     const values = { region: "East", store: "42", sku: "A" };
-    const next = hierarchicalTrail([r, s, k], 0, TRACKED, values, {}, false);
+    const settled = settleHierarchical(TRACKED, prev, values, 0, false);
+    assert.deepEqual(settled.cleared, []);
+    const next = hierarchicalTrail(TRACKED, settled.values, {}, false);
     assert.deepEqual(
       next.map((x) => x.label),
       ["region: East", "store: 42", "sku: A"],
     );
     assert.deepEqual(next[0].snapshot, values);
   });
-
-  test("clearDownstream off: rebuild stops at the first unset level", () => {
-    const values = { region: "East", store: null, sku: "A" };
-    const next = hierarchicalTrail([r, s, k], 0, TRACKED, values, {}, false);
-    assert.deepEqual(
-      next.map((x) => x.label),
-      ["region: East"],
-    );
-  });
-
-  test("clear at a level trims it and everything below (clearDownstream on)", () => {
-    const values = { region: "West", store: null, sku: "A" };
-    const next = hierarchicalTrail([r, s, k], 1, TRACKED, values, {}, true);
-    assert.deepEqual(
-      next.map((x) => x.label),
-      ["region: West"],
-    );
-  });
-
-  test("clear at a level keeps live downstream crumbs (clearDownstream off)", () => {
-    const values = { region: "West", store: null, sku: "A" };
-    const next = hierarchicalTrail([r, s, k], 1, TRACKED, values, {}, false);
-    assert.deepEqual(
-      next.map((x) => x.label),
-      ["region: West", "sku: A"],
-    );
-  });
-
-  test("collapses a legacy append trail", () => {
-    const values = { region: "West", store: "42", sku: "B" };
-    const appendTrail = [r, s, step("region", "region: West"), k];
-    const next = hierarchicalTrail(appendTrail, 2, TRACKED, values, {}, true);
-    assert.deepEqual(
-      next.map((x) => x.name),
-      ["region", "store", "sku"],
-    );
-    assert.equal(next[2].label, "sku: B");
-  });
 });
 
-describe("downstreamToClear", () => {
-  test("lists only set variables below the index", () => {
+describe("restoreHierarchicalStep (crumb click)", () => {
+  test("clearDownstream off: upstream click keeps filters and the full trail (finding 1)", () => {
+    // Drilled West › 42 › A, then switched region to East.
+    const live = { region: "East", store: "42", sku: "A" };
+    const { values, steps } = restoreHierarchicalStep(0, TRACKED, live, {}, false);
+    assert.deepEqual(values, live);
     assert.deepEqual(
-      downstreamToClear(TRACKED, { region: "W", store: null, sku: "A" }, 0),
-      ["sku"],
+      steps.map((x) => x.label),
+      ["region: East", "store: 42", "sku: A"],
     );
+  });
+
+  test("clearDownstream on: clicking a level nulls below and trims the trail", () => {
+    const live = { region: "West", store: "42", sku: "A" };
+    const { values, steps } = restoreHierarchicalStep(1, TRACKED, live, {}, true);
+    assert.deepEqual(values, { region: "West", store: "42", sku: null });
     assert.deepEqual(
-      downstreamToClear(TRACKED, { region: "W", store: "1", sku: "A" }, 2),
-      [],
+      steps.map((x) => x.label),
+      ["region: West", "store: 42"],
     );
   });
 });
@@ -288,8 +344,6 @@ describe("displayedSteps", () => {
     // BreadcrumbWidget passes POSITIVE_INFINITY in hierarchical mode, so a
     // small maxSteps left over from append authoring can't hide levels.
     const levels = hierarchicalTrail(
-      [],
-      0,
       TRACKED,
       { region: "West", store: "42", sku: "A" },
       {},
